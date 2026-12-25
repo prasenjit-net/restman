@@ -6,6 +6,8 @@ Early development. The app opens, edits, sends, runs and saves collections, and
 `restman run` runs them from the command line, scripts and tests included. See
 [PLAN.md](PLAN.md) for what comes next.
 
+![A request with its parameters, the JSON response below it and the same request as a cURL command](docs/screenshots/showcase.png)
+
 ## Use
 
 ```sh
@@ -14,6 +16,7 @@ restman run api.json -e dev.json --env-var token=abc
 restman run api.json -d rows.csv -r cli,junit   # once per row, with a JUnit file
 make check     # what CI runs: format, clippy, tests
 make bundle    # target/Restman.app (macOS)
+make screenshots  # redraw the pictures on this page
 make help      # everything else
 ```
 
@@ -23,6 +26,18 @@ as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
 `NO_PROXY` are respected.
 
 ## In the app
+
+Request and response side by side, with part of the JSON folded:
+
+![Request on the left, response on the right](docs/screenshots/across.png)
+
+Cmd+K finds any request or command:
+
+![The search box listing requests that match "ship"](docs/screenshots/palette.png)
+
+The light theme, with an environment's values and the console open:
+
+![The app in its light theme](docs/screenshots/light.png)
 
 - Edits change the open collection; Save writes it back to its file. If another
   program changed the file meanwhile, you are asked first.

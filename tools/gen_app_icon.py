@@ -8,8 +8,8 @@ import math, pathlib, struct, zlib
 
 SIZE = 1024
 OUT = pathlib.Path(__file__).resolve().parent.parent / "assets/icons/restman.png"
-TILE, EDGE = (37, 37, 38), (69, 69, 69)
-REQUEST, RESPONSE = (0, 122, 204), (204, 204, 204)
+TILE, EDGE = (28, 39, 50), (52, 70, 86)
+REQUEST, RESPONSE = (255, 181, 46), (232, 238, 243)
 
 
 def rounded_box(x, y, half, radius):

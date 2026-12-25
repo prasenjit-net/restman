@@ -17,8 +17,10 @@ fn window(app: RestmanApp) -> Harness<'static, RestmanApp> {
 }
 
 fn sized_window(app: RestmanApp, size: [f32; 2]) -> Harness<'static, RestmanApp> {
+    let sharp = std::env::var_os("RESTMAN_SCREENSHOTS").is_some();
     let mut harness = Harness::builder()
         .with_size(size)
+        .with_pixels_per_point(if sharp { 2.0 } else { 1.0 })
         .with_context_setup(|ctx| {
             crate::platform::configure_fonts(ctx);
             crate::ui::theme::configure_ui(ctx);

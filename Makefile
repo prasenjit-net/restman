@@ -1,8 +1,8 @@
 .DEFAULT_GOAL := help
-.PHONY: help build release run test lint fmt check bundle icon bump clean
+.PHONY: help build release run test lint fmt check bundle icon screenshots bump clean
 
 help: ## Show this help
-	@awk -F ':.*## ' '/^[a-z]+:.*## / {printf "  %-9s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk -F ':.*## ' '/^[a-z]+:.*## / {printf "  %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## Debug build
 	cargo build
@@ -31,6 +31,11 @@ bundle: ## Build target/Restman.app (macOS)
 
 icon: ## Regenerate the application icon
 	python3 tools/gen_app_icon.py
+
+screenshots: ## Redraw the pictures in the README
+	mkdir -p target/screenshots docs/screenshots
+	RESTMAN_SCREENSHOTS="$(CURDIR)/target/screenshots" cargo test -p restman --bin restman
+	cd target/screenshots && cp showcase.png across.png light.png palette.png "$(CURDIR)/docs/screenshots"
 
 bump: ## Bump the version; LEVEL=patch|minor|major
 	cargo xtask bump-version $(or $(LEVEL),patch)
