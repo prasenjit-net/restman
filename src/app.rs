@@ -543,16 +543,40 @@ impl RestmanApp {
             let scope = Variables::environment_scope(&open.file.document.content);
             Some(overlaid(scope, &open.session))
         };
+        let environment = scope(self.environment).unwrap_or_default();
+        let variables = self
+            .collection
+            .as_ref()
+            .map_or(&[][..], |open| &open.content().variable);
+        let collection = self.collection.as_ref().map_or_else(Scope::new, |open| {
+            overlaid(Variables::collection_scope(variables), &open.session)
+        });
+        let secrets = |id: Option<u64>| {
+            let open = id.and_then(|id| self.environment(id));
+            let values = open.map_or(&[][..], |open| &open.file.document.content.values);
+            let secret = values.iter().filter(|value| value.is_secret());
+            secret.map(|value| value.key.clone())
+        };
+        let in_collection = variables.iter().filter(|variable| variable.is_secret());
+        // A name is as secret as the value that is used for it.
+        let mut secret: BTreeSet<String> = secrets(self.environment).collect();
+        secret.extend(
+            in_collection
+                .map(|variable| variable.name().to_owned())
+                .filter(|name| !environment.contains_key(name)),
+        );
+        secret.extend(
+            secrets(Some(GLOBALS))
+                .filter(|name| !environment.contains_key(name) && !collection.contains_key(name)),
+        );
         Variables {
-            environment: scope(self.environment).unwrap_or_default(),
+            secret,
+            environment,
             environment_name: self
                 .environment
                 .and_then(|id| self.environment(id)?.file.document.content.name.clone()),
             globals: scope(Some(GLOBALS)).unwrap_or_default(),
-            collection: self.collection.as_ref().map_or_else(Scope::new, |open| {
-                let scope = Variables::collection_scope(&open.content().variable);
-                overlaid(scope, &open.session)
-            }),
+            collection,
             ..Variables::default()
         }
     }

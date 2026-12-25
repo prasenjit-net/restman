@@ -3,7 +3,7 @@ use super::{
     Page,
     fields::{self, AuthContext, Table, padded},
     icons::{self, Icon},
-    syntax,
+    suggest, syntax,
     theme::{self, colors},
     widgets,
 };
@@ -219,8 +219,10 @@ fn field(
         .font(font.clone())
         .color(colors().faint);
     let mut layouter = syntax::address_layouter(variables, font.clone());
+    let field_id = id.with("url");
+    let typed = suggest::before(ui, field_id, &mut text, variables);
     let edit = TextEdit::singleline(&mut text)
-        .id(id.with("url"))
+        .id(field_id)
         .font(font)
         .frame(egui::Frame::new().inner_margin(vec2(11.0, 0.0)))
         .min_size(place.size())
@@ -230,7 +232,8 @@ fn field(
         .layouter(&mut layouter);
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("url").max_rect(place));
     let field = theme::named(child.add(edit), "URL");
-    if field.changed() {
+    suggest::after(ui, field_id, &field, field.rect, &text, variables);
+    if field.changed() || typed {
         // The field drops line breaks; look at what was pasted.
         let pasted = ui.input(|input| {
             input.events.iter().find_map(|event| match event {
@@ -549,7 +552,14 @@ fn script(ui: &mut Ui, id: Id, events: &mut Vec<Event>, listen: &str) -> bool {
     } else {
         "pm.variables.set(\"time\", Date.now());"
     };
-    let changed = fields::code(ui, id.with(listen), &mut source, Language::JavaScript, hint);
+    let changed = fields::code(
+        ui,
+        id.with(listen),
+        &mut source,
+        Language::JavaScript,
+        hint,
+        None,
+    );
     if changed {
         set_script_source(events, listen, &source);
     }
@@ -651,7 +661,8 @@ fn body(
                 _ => Language::Plain,
             };
             let mut text = body.raw.clone().unwrap_or_default();
-            let changed = fields::code(ui, id.with("raw"), &mut text, language, "");
+            let changed =
+                fields::code(ui, id.with("raw"), &mut text, language, "", Some(variables));
             if changed {
                 body.raw = Some(text);
             }
@@ -687,7 +698,7 @@ fn body(
         }
         "graphql" => {
             let mut content = body.graphql.clone().unwrap_or_default();
-            let changed = graphql(ui, id, &mut content);
+            let changed = graphql(ui, id, &mut content, variables);
             if changed {
                 body.graphql = Some(content);
             }
@@ -738,7 +749,7 @@ fn form_field(
     changed
 }
 
-fn graphql(ui: &mut Ui, id: Id, content: &mut Value) -> bool {
+fn graphql(ui: &mut Ui, id: Id, content: &mut Value, variables: &Variables) -> bool {
     if !content.is_object() {
         *content = json!({});
     }
@@ -753,7 +764,7 @@ fn graphql(ui: &mut Ui, id: Id, content: &mut Value) -> bool {
             ui.allocate_ui(half, |ui| {
                 ui.set_min_size(half);
                 let mut text = display_value(&content[key]);
-                if fields::code(ui, id.with(key), &mut text, language, hint) {
+                if fields::code(ui, id.with(key), &mut text, language, hint, Some(variables)) {
                     content[key] = text.into();
                     changed = true;
                 }

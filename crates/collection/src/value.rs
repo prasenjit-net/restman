@@ -166,6 +166,10 @@ pub struct Variable {
 }
 
 impl Variable {
+    pub fn is_secret(&self) -> bool {
+        self.kind.as_deref() == Some("secret")
+    }
+
     /// The variable's name; older exports only carry an `id`.
     pub fn name(&self) -> &str {
         self.key

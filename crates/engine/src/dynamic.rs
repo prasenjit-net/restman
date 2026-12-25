@@ -36,6 +36,48 @@ const COLORS: &[&str] = &[
     "red", "green", "blue", "yellow", "orange", "purple", "teal", "black", "white", "silver",
 ];
 
+/// Every name [`generate`] knows, without the dollar sign.
+pub const NAMES: &[&str] = &[
+    "guid",
+    "isoTimestamp",
+    "randomAlphaNumeric",
+    "randomBoolean",
+    "randomCity",
+    "randomColor",
+    "randomCompanyName",
+    "randomCountry",
+    "randomCountryCode",
+    "randomDomainName",
+    "randomDomainWord",
+    "randomEmail",
+    "randomExampleEmail",
+    "randomFileName",
+    "randomFirstName",
+    "randomFullName",
+    "randomHexColor",
+    "randomIP",
+    "randomIPV6",
+    "randomInt",
+    "randomLastName",
+    "randomLoremSentence",
+    "randomLoremSlug",
+    "randomLoremWord",
+    "randomLoremWords",
+    "randomMACAddress",
+    "randomNoun",
+    "randomPassword",
+    "randomPhoneNumber",
+    "randomPhrase",
+    "randomPrice",
+    "randomStreetAddress",
+    "randomUUID",
+    "randomUrl",
+    "randomUserName",
+    "randomWord",
+    "randomWords",
+    "timestamp",
+];
+
 /// A value for `$name`, given without the dollar sign.
 pub(crate) fn generate(name: &str) -> Option<String> {
     let first = || pick(FIRST_NAMES);
@@ -91,4 +133,14 @@ pub(crate) fn generate(name: &str) -> Option<String> {
 
 fn pick(options: &'static [&'static str]) -> &'static str {
     choice(options).copied().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_listed_name_has_a_value() {
+        for name in super::NAMES {
+            assert!(super::generate(name).is_some(), "{name}");
+        }
+    }
 }

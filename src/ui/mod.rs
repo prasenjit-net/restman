@@ -12,6 +12,7 @@ mod response;
 mod runner;
 mod settings;
 mod sidebar;
+mod suggest;
 mod syntax;
 mod tabs;
 pub(crate) mod theme;
