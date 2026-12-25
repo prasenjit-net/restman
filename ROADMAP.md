@@ -25,7 +25,7 @@ item back where it was, with everything in it.
 *Done when* Cmd+F (Ctrl+F on Windows and Linux) finds text in a response body,
 shows the number of matches, steps through them, and unfolds JSON that hides one.
 
-### 5. A better body editor
+### 4. A better body editor
 
 The JSON and XML editor is close to plain text: new lines start at the left
 edge, brackets have to be closed by hand, only JSON can be formatted, and XML has
