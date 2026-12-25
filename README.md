@@ -4,7 +4,7 @@ A native API client for Postman v2.1 collections, built with Rust and egui.
 
 Early development. The app opens, edits, sends, runs and saves collections, and
 `restman run` runs them from the command line, scripts and tests included. See
-[PLAN.md](PLAN.md) for what comes next.
+[ROADMAP.md](ROADMAP.md) for what comes next.
 
 ![A request with its parameters, the JSON response below it and the same request as a cURL command](docs/screenshots/showcase.png)
 
