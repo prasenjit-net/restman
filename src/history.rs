@@ -1,6 +1,6 @@
 //! Requests sent before.
 use crate::sender::Exchange;
-use restman_collection::{RequestItem, RequestSpec, Url};
+use restman_collection::RequestItem;
 use serde::{Deserialize, Serialize};
 
 /// Older entries are dropped.
@@ -19,12 +19,7 @@ pub(crate) struct Entry {
 impl Entry {
     /// The address with variables still in place.
     pub(crate) fn address(&self) -> String {
-        match &self.item.request {
-            RequestSpec::Url(url) => url.clone(),
-            RequestSpec::Full(request) => {
-                request.url.as_ref().map(Url::edit_text).unwrap_or_default()
-            }
-        }
+        crate::model::address(&self.item)
     }
 
     /// When it was sent, in local time.

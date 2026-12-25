@@ -1,8 +1,11 @@
 //! The settings dialog's content.
-use super::theme;
+use super::{
+    theme::{self, colors},
+    widgets,
+};
 use crate::{
     app::Command,
-    settings::{Certificate, ProxyMode, Settings, SettingsFile},
+    settings::{Certificate, ProxyMode, Settings, SettingsFile, ThemeChoice},
 };
 use eframe::egui::{Align, DragValue, Layout, RichText, ScrollArea, TextEdit, Ui, vec2};
 use restman_engine::HttpVersion;
@@ -12,21 +15,43 @@ const LABEL_WIDTH: f32 = 150.0;
 pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Command>) {
     ScrollArea::vertical()
         .id_salt("settings")
-        .max_height(460.0)
+        .max_height((ui.ctx().content_rect().height() - 220.0).clamp(200.0, 620.0))
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             // Room for the scroll bar.
             ui.set_max_width(ui.available_width() - 14.0);
+            heading(ui, "Appearance");
+            let mut appearance = settings.appearance;
+            row(ui, "Theme", |ui| {
+                let themes = [
+                    (ThemeChoice::System, "System"),
+                    (ThemeChoice::Light, "Light"),
+                    (ThemeChoice::Dark, "Dark"),
+                ];
+                widgets::segmented(ui, &mut appearance.theme, &themes);
+            });
+            row(ui, "Row height", |ui| {
+                let heights = [(false, "Compact"), (true, "Roomy")];
+                widgets::segmented(ui, &mut appearance.roomy, &heights);
+            });
+            row(ui, "Pointer light", |ui| {
+                let choices = [(true, "On"), (false, "Off")];
+                widgets::segmented(ui, &mut appearance.pointer_light, &choices);
+                ui.weak("Dividers and rows brighten near the pointer");
+            });
+            if appearance != settings.appearance {
+                commands.push(Command::SetAppearance(appearance));
+            }
+
             heading(ui, "Requests");
             row(ui, "HTTP version", |ui| {
-                for (value, name) in [
+                let versions = [
                     (HttpVersion::Http1, "HTTP/1.1"),
                     (HttpVersion::Auto, "Automatic"),
                     (HttpVersion::Http2, "HTTP/2"),
-                ] {
-                    ui.radio_value(&mut settings.http_version, value, name);
-                }
+                ];
+                widgets::segmented(ui, &mut settings.http_version, &versions);
             });
             row(ui, "Time limit", |ui| {
                 let limit = DragValue::new(&mut settings.timeout)
@@ -36,24 +61,22 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
                 ui.weak("0 for none");
             });
             row(ui, "", |ui| {
-                ui.checkbox(&mut settings.follow_redirects, "Follow redirects");
+                widgets::checkbox(ui, &mut settings.follow_redirects, "Follow redirects");
             });
 
             heading(ui, "Proxy");
             row(ui, "Use", |ui| {
-                for (value, name, hint) in [
-                    (
-                        ProxyMode::Environment,
-                        "Environment",
-                        "The HTTP_PROXY, HTTPS_PROXY and NO_PROXY variables",
-                    ),
-                    (ProxyMode::Off, "No proxy", "Always connect directly"),
-                    (ProxyMode::Custom, "This one", "The proxy given below"),
-                ] {
-                    ui.radio_value(&mut settings.proxy_mode, value, name)
-                        .on_hover_text(hint);
-                }
+                let modes = [
+                    (ProxyMode::Environment, "Environment"),
+                    (ProxyMode::Off, "No proxy"),
+                    (ProxyMode::Custom, "This one"),
+                ];
+                widgets::segmented(ui, &mut settings.proxy_mode, &modes);
             });
+            if settings.proxy_mode == ProxyMode::Environment {
+                let hint = "The HTTP_PROXY, HTTPS_PROXY and NO_PROXY variables";
+                row(ui, "", |ui| ui.weak(hint));
+            }
             if settings.proxy_mode == ProxyMode::Custom {
                 let hint = "http://user:password@host:port";
                 text(ui, "Address", &mut settings.proxy, hint);
@@ -63,7 +86,8 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
 
             heading(ui, "Certificates");
             row(ui, "", |ui| {
-                ui.checkbox(
+                widgets::checkbox(
+                    ui,
                     &mut settings.verify_certificates,
                     "Verify server certificates",
                 );
@@ -78,7 +102,7 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(format!("Client certificate {}", index + 1));
-                        if theme::close_button(ui, "Remove certificate").clicked() {
+                        if widgets::close_button(ui, "Remove certificate").clicked() {
                             remove = Some(index);
                         }
                     });
@@ -100,7 +124,7 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
                     row(ui, "Passphrase", |ui| {
                         let edit = TextEdit::singleline(&mut certificate.passphrase)
                             .password(true)
-                            .margin(vec2(6.0, 4.0))
+                            .margin(vec2(10.0, 5.0))
                             .desired_width(f32::INFINITY);
                         theme::named(ui.add(edit), "Passphrase");
                     });
@@ -120,18 +144,22 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
 }
 
 fn heading(ui: &mut Ui, text: &str) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(text).color(theme::BRIGHT));
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(text)
+            .font(theme::bold(13.0))
+            .color(colors().ink),
+    );
 }
 
-fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
-            vec2(LABEL_WIDTH, 24.0),
+            vec2(LABEL_WIDTH, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_width(LABEL_WIDTH);
-                ui.label(RichText::new(label).color(theme::MUTED));
+                ui.label(RichText::new(label).color(colors().dim));
             },
         );
         content(ui);
@@ -140,9 +168,10 @@ fn row(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
 
 fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
     let edit = TextEdit::singleline(text)
-        .margin(vec2(6.0, 4.0))
+        .margin(vec2(10.0, 5.0))
+        .align(eframe::egui::Align2::LEFT_CENTER)
         .desired_width(ui.available_width())
-        .hint_text(RichText::new(hint).color(theme::FAINT));
+        .hint_text(RichText::new(hint).color(colors().faint));
     theme::named(ui.add(edit), label);
 }
 

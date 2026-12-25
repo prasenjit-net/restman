@@ -1,36 +1,33 @@
 //! What came back: body, headers, cookies, tests, console and timings.
-use super::{fields, syntax, theme};
+use super::{
+    fields::padded,
+    icons::{self, Icon},
+    syntax,
+    theme::{self, colors},
+    widgets,
+};
 use crate::{
-    app::{Command, ReplySection, ReplyView, Tab},
-    format::Language,
+    app::{BodyMode, Command, ReplySection, ReplyView, Tab},
+    format::{BodyText, Grid, Language},
     sender::{Exchange, excerpt},
 };
-use eframe::egui::{self, Label, Layout, RichText, ScrollArea, Spinner, TextWrapMode, Ui, vec2};
+use eframe::egui::{
+    self, Align2, Label, Rect, RichText, ScrollArea, Sense, Stroke, TextWrapMode, Ui, WidgetInfo,
+    pos2, vec2,
+};
 use restman_engine::{CookieJar, Response};
-use std::time::Duration;
+use std::collections::BTreeSet;
 
 pub(crate) fn show(ui: &mut Ui, tab: &mut Tab, cookies: &CookieJar, commands: &mut Vec<Command>) {
-    if let Some(pending) = &tab.pending {
-        ui.horizontal(|ui| {
-            ui.add(Spinner::new().size(14.0));
-            let seconds = pending.started.elapsed().as_secs_f32();
-            ui.label(format!("Sending… {seconds:.1} s"));
-        });
-        ui.ctx().request_repaint_after(Duration::from_millis(100));
-        return;
-    }
-    if let Some(reply) = &tab.reply {
+    if tab.pending.is_some() {
+        widgets::empty(ui, "", "Waiting for the response.", |_| {});
+    } else if let Some(reply) = &tab.reply {
         exchange(ui, tab.id, &mut tab.reply_view, reply, cookies, commands);
-        return;
-    }
-    let shortcut = if cfg!(target_os = "macos") {
-        "Cmd+Enter"
     } else {
-        "Ctrl+Enter"
-    };
-    ui.weak(format!(
-        "Send the request to see its response ({shortcut})."
-    ));
+        let text = "Send the request and the response appears here. Afterwards, the line above \
+                    shows where the time went.";
+        widgets::empty(ui, "No response yet", text, |_| {});
+    }
 }
 
 /// One request's outcome. `id` tells several of them apart.
@@ -65,76 +62,79 @@ pub(crate) fn exchange(
         .as_ref()
         .map(|response| cookies.matching(&response.url))
         .unwrap_or_default();
-    ui.horizontal(|ui| {
-        let headers = reply
-            .response
-            .as_ref()
-            .map_or(0, |response| response.headers.len());
-        fields::sections(
-            ui,
-            &mut view.section,
-            &[
-                (ReplySection::Body, "Body", String::new()),
-                (ReplySection::Headers, "Headers", some(headers)),
-                (ReplySection::Cookies, "Cookies", some(cookie_list.len())),
-                (ReplySection::Tests, "Tests", tests),
-                (
-                    ReplySection::Console,
-                    "Console",
-                    some(
-                        reply
-                            .console
-                            .iter()
-                            .filter(|line| line.level != "sent")
-                            .count(),
-                    ),
-                ),
-                (ReplySection::Details, "Details", String::new()),
-            ],
-            if reply.failed_tests() > 0 {
-                theme::ERROR
-            } else {
-                theme::GOOD
-            },
-        );
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(response) = &reply.response {
-                summary(ui, reply, response);
-            }
-        });
+    let headers = reply
+        .response
+        .as_ref()
+        .map_or(0, |response| response.headers.len());
+    let logged = reply.console.iter().filter(|line| line.level != "sent");
+    let failed = reply.failed_tests() > 0;
+    let headings = [
+        (ReplySection::Body, "Body", String::new()),
+        (ReplySection::Headers, "Headers", some(headers)),
+        (ReplySection::Cookies, "Cookies", some(cookie_list.len())),
+        (ReplySection::Tests, "Tests", tests),
+        (ReplySection::Console, "Console", some(logged.count())),
+        (ReplySection::Details, "Details", String::new()),
+    ];
+    let remarks = if failed { colors().bad } else { colors().faint };
+    // In a narrow pane, the outcome goes below the headings.
+    let wide = ui.available_width() > 700.0;
+    widgets::strip(ui, |ui| {
+        let section = &mut view.section;
+        if wide {
+            widgets::sections(ui, section, &headings, remarks);
+            widgets::rest(ui, |ui| outcome(ui, view, reply, commands));
+        } else {
+            ScrollArea::horizontal()
+                .id_salt("headings")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| widgets::sections(ui, section, &headings, remarks));
+                });
+        }
     });
-    ui.add_space(6.0);
+    if !wide && reply.response.is_some() {
+        widgets::strip(ui, |ui| {
+            widgets::rest(ui, |ui| outcome(ui, view, reply, commands));
+        });
+    }
     if let Some(error) = &reply.error {
-        ui.add(Label::new(RichText::new(error).color(theme::ERROR)).wrap());
-        ui.add_space(6.0);
+        padded(ui, |ui| {
+            let title = RichText::new("There is no response").font(theme::bold(14.0));
+            ui.label(title.color(colors().ink));
+            ui.add_space(4.0);
+            ui.add(Label::new(RichText::new(error).color(colors().bad)).wrap());
+        });
     }
     if reply.skipped {
-        ui.weak("A pre-request script skipped this request.");
+        nothing(ui, "A pre-request script skipped this request.");
     }
     match view.section {
         ReplySection::Body => {
             if let Some(response) = &reply.response {
-                body(ui, id, &mut view.raw, reply, response, commands);
+                body(ui, id, view, reply, response, commands);
             }
         }
         ReplySection::Headers => {
-            let headers = reply
-                .response
-                .as_ref()
-                .map(|response| response.headers.as_slice());
-            list(ui, headers.unwrap_or_default(), "No headers.");
+            let headers = reply.response.as_ref();
+            let headers = headers.map(|response| response.headers.as_slice());
+            let headers = headers.unwrap_or_default();
+            if headers.is_empty() {
+                nothing(ui, "No headers.");
+            }
+            scrolled(ui, |ui| table(ui, headers));
         }
         ReplySection::Cookies => {
             if cookie_list.is_empty() {
-                ui.weak("No cookies are stored for this address.");
+                nothing(ui, "No cookies are stored for this address.");
             }
-            ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            scrolled(ui, |ui| {
                 for cookie in &cookie_list {
                     ui.horizontal(|ui| {
-                        if theme::close_button(ui, "Delete cookie").clicked() {
+                        if widgets::close_button(ui, "Delete cookie").clicked() {
                             cookies.remove(cookie);
                         }
-                        ui.monospace(RichText::new(&cookie.name).color(theme::BRIGHT));
+                        ui.monospace(RichText::new(&cookie.name).color(colors().key));
                         ui.monospace(&cookie.value);
                         let mut notes = format!("{}{}", cookie.domain, cookie.path);
                         if let Some(expires) = &cookie.expires {
@@ -158,157 +158,460 @@ pub(crate) fn exchange(
     }
 }
 
-fn summary(ui: &mut Ui, reply: &Exchange, response: &Response) {
-    ui.spacing_mut().item_spacing.x = 12.0;
-    ui.weak(size(response.transferred));
-    ui.weak(format!("{} ms", response.timings.total.as_millis()));
+/// Status and size, and what can be done with the body; laid out from the
+/// right.
+fn outcome(ui: &mut Ui, view: &mut ReplyView, reply: &Exchange, commands: &mut Vec<Command>) {
+    let Some(response) = &reply.response else {
+        return;
+    };
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.add_space(6.0);
+    let text = &reply.body;
+    if view.section == ReplySection::Body && !reply.body_dropped && !response.body.is_empty() {
+        if widgets::icon_button(ui, Icon::Download, "Save response to a file").clicked() {
+            commands.push(Command::SaveReply);
+        }
+        if !text.binary && widgets::icon_button(ui, Icon::Copy, "Copy response").clicked() {
+            // The displayed lines may be broken up; copy what was received.
+            let copy = match &text.pretty {
+                Some(lines) if view.mode != BodyMode::Raw => lines.join("\n"),
+                _ => String::from_utf8_lossy(&response.body).into_owned(),
+            };
+            commands.push(Command::Copy(copy, "Response copied".into()));
+        }
+        if text.pretty.is_some() {
+            widgets::segmented(
+                ui,
+                &mut view.mode,
+                &[
+                    (BodyMode::Pretty, "Pretty"),
+                    (BodyMode::Raw, "Raw"),
+                    (BodyMode::Table, "Table"),
+                ],
+            );
+        }
+        ui.add_space(6.0);
+    }
+    let faint = |text: String| RichText::new(text).size(12.0).color(colors().dim);
+    ui.label(faint(size(response.transferred)));
+    ui.add_space(6.0);
     let status = format!("{} {}", response.status, response.reason);
-    let color = theme::status_color(response.status);
-    ui.label(RichText::new(status.trim_end()).color(color).strong());
+    widgets::badge(ui, status.trim_end(), theme::status_color(response.status));
     let failed = reply.failed_tests();
     if failed > 0 {
         let noun = if failed == 1 { "failure" } else { "failures" };
-        ui.colored_label(theme::ERROR, format!("{failed} {noun}"));
+        widgets::badge(ui, &format!("{failed} {noun}"), colors().bad);
     }
 }
+
+fn nothing(ui: &mut Ui, text: &str) {
+    widgets::empty(ui, "", text, |_| {});
+}
+
+fn scrolled(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .id_salt("reply")
+        .auto_shrink(false)
+        .show(ui, |ui| padded(ui, content));
+}
+
+/// Which lines are left when some objects and lists are folded away.
+struct Folds {
+    /// For each one: the row it is in, and how many lines are hidden so far.
+    folds: Vec<(usize, usize)>,
+    hidden: usize,
+}
+
+impl Folds {
+    fn new(text: &BodyText, folded: &BTreeSet<usize>) -> Self {
+        let mut folds = Vec::new();
+        let (mut hidden, mut end) = (0, None);
+        for &line in folded {
+            // Not those within another one.
+            if end.is_some_and(|end| line <= end) {
+                continue;
+            }
+            let Some(last) = text.nodes.get(line).and_then(|node| node.end) else {
+                continue;
+            };
+            let row = line - hidden;
+            hidden += last - line;
+            folds.push((row, hidden));
+            end = Some(last);
+        }
+        Self { folds, hidden }
+    }
+
+    fn line(&self, row: usize) -> usize {
+        let before = self.folds.partition_point(|(at, _)| *at < row);
+        row + before.checked_sub(1).map_or(0, |last| self.folds[last].1)
+    }
+}
+
+const PATH_HEIGHT: f32 = 28.0;
 
 fn body(
     ui: &mut Ui,
     id: u64,
-    raw: &mut bool,
+    view: &mut ReplyView,
     reply: &Exchange,
     response: &Response,
     commands: &mut Vec<Command>,
 ) {
     if reply.body_dropped {
-        ui.weak("The body was not kept, to save memory in a long run.");
+        nothing(ui, "The body was not kept, to save memory in a long run.");
         return;
     }
     if response.body.is_empty() {
-        ui.weak("The response has no body.");
+        nothing(ui, "The response has no body.");
         return;
     }
     let text = &reply.body;
-    let lines = match &text.pretty {
-        Some(pretty) if !*raw => pretty,
-        _ => &text.raw,
-    };
-    ui.horizontal(|ui| {
-        if text.pretty.is_some() {
-            for (name, value) in [("Pretty", false), ("Raw", true)] {
-                if ui.selectable_label(*raw == value, name).clicked() {
-                    *raw = value;
+    if text.binary {
+        let what = format!("{} of binary data.", size(response.body.len()));
+        nothing(ui, &what);
+        return;
+    }
+    match (&text.pretty, view.mode) {
+        (Some(_), BodyMode::Table) => match text.grid() {
+            Some(rows) => grid(ui, id, rows),
+            None => {
+                let why = "The table needs a list of objects in the response.";
+                widgets::empty(ui, "Nothing to tabulate", why, |_| {});
+            }
+        },
+        (Some(lines), BodyMode::Pretty) => {
+            let space = ui.available_rect_before_wrap();
+            let foot = space.with_min_y(space.bottom() - PATH_HEIGHT);
+            let place = space.with_max_y(foot.top());
+            widgets::area(ui, "json", place, egui::Color32::TRANSPARENT, |ui| {
+                json(ui, id, lines, text, view, commands);
+            });
+            path(ui, foot, text, view.hovered);
+        }
+        _ => {
+            let digits = text.raw.len().to_string().len();
+            let height = syntax::LINE_HEIGHT;
+            ui.add_space(6.0);
+            ui.spacing_mut().interact_size.y = height;
+            ScrollArea::both()
+                .id_salt(("raw", id))
+                .auto_shrink(false)
+                .show_rows(ui, height, text.raw.len(), |ui, range| {
+                    for index in range {
+                        widgets::row(ui, height, |ui| {
+                            let line = &text.raw[index];
+                            number(ui, index, digits);
+                            let job = syntax::code(line, Language::Plain);
+                            ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend));
+                        });
+                    }
+                });
+        }
+    }
+}
+
+fn number(ui: &mut Ui, index: usize, digits: usize) -> Rect {
+    let size = vec2(20.0 + 8.0 * digits.max(3) as f32, syntax::LINE_HEIGHT);
+    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+    let at = place.right_center() - vec2(6.0, 0.0);
+    let font = theme::mono(syntax::CODE_SIZE);
+    let text = (index + 1).to_string();
+    let color = colors().faint;
+    widgets::line(ui, at, Align2::RIGHT_CENTER, &text, font, color, size.x);
+    place
+}
+
+/// Indented JSON, whose objects and lists can be folded. Only the visible lines
+/// are laid out, so size does not matter.
+fn json(
+    ui: &mut Ui,
+    id: u64,
+    lines: &[String],
+    text: &BodyText,
+    view: &mut ReplyView,
+    commands: &mut Vec<Command>,
+) {
+    let folds = Folds::new(text, &view.folded);
+    let digits = lines.len().to_string().len();
+    let height = syntax::LINE_HEIGHT;
+    let font = theme::mono(syntax::CODE_SIZE);
+    let letter = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+    // An object or list is marked at both ends.
+    let marked = view.hovered.and_then(|line| text.nodes.get(line));
+    let marked = marked
+        .map(|node| node.start)
+        .filter(|start| text.nodes[*start].end.is_some());
+    let mut hovered = None;
+    let mut toggle = None;
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    ui.spacing_mut().interact_size.y = height;
+    ScrollArea::both()
+        .id_salt(("json", id))
+        .auto_shrink(false)
+        .show_rows(ui, height, lines.len() - folds.hidden, |ui, range| {
+            for row in range {
+                let index = folds.line(row);
+                let node = text.nodes[index];
+                let line = &lines[index];
+                let background = ui.painter().add(egui::Shape::Noop);
+                let shown = ui.horizontal(|ui| {
+                    ui.set_height(height);
+                    number(ui, index, digits);
+                    let size = vec2(20.0, height);
+                    let (arrow, _) = ui.allocate_exact_size(size, Sense::hover());
+                    let left = arrow.right();
+                    let folded = view.folded.contains(&index);
+                    if node.end.is_some() {
+                        let place = arrow.expand2(vec2(2.0, 0.0));
+                        let salt = ui.scope_id().with(("fold", index));
+                        let button = ui.interact(place, salt, Sense::click());
+                        button.widget_info(|| {
+                            let action = if folded { "Expand" } else { "Collapse" };
+                            let name = format!("{action} {}", text.path(index));
+                            WidgetInfo::labeled(egui::Role::Button, true, name)
+                        });
+                        let color = if button.hovered() {
+                            colors().accent_text
+                        } else {
+                            colors().faint
+                        };
+                        let at = arrow.center();
+                        widgets::caret(ui, ui.painter(), at, button.id, !folded, color);
+                        if button.clicked() {
+                            toggle = Some(index);
+                        }
+                    }
+                    let depth = (line.len() - line.trim_start().len()) / 2;
+                    let guide = Stroke::new(1.0, colors().line);
+                    for level in 0..depth {
+                        let x = left + letter * 2.0 * level as f32 + 1.0;
+                        ui.painter().vline(x, arrow.y_range(), guide);
+                    }
+                    let mut job = syntax::code(line, text.language);
+                    if let (true, Some(end)) = (folded, node.end) {
+                        let mut add = |text: &str, color, background| {
+                            let mut format = egui::TextFormat::simple(font.clone(), color);
+                            format.background = background;
+                            format.line_height = Some(height);
+                            job.append(text, 0.0, format);
+                        };
+                        let what = folded_text(text, index, end, line.ends_with('['));
+                        add(&what, colors().faint, colors().hover);
+                        let close = lines[end].trim_start();
+                        add(close, colors().ink, egui::Color32::TRANSPARENT);
+                    }
+                    ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend))
+                });
+                let place = shown.response.rect;
+                let right = place.right().max(ui.clip_rect().right());
+                let place = place.with_max_x(right);
+                let over = ui.rect_contains_pointer(place);
+                if over {
+                    hovered = Some(index);
+                }
+                if over || marked == Some(node.start) {
+                    let fill = egui::Shape::rect_filled(place, 0.0, colors().hover);
+                    ui.painter().set(background, fill);
+                }
+                if shown.inner.clicked() {
+                    let path = text.path(index);
+                    let message = format!("Copied {path}");
+                    commands.push(Command::Copy(path, message));
                 }
             }
-        }
-        if !text.binary && ui.button("Copy").clicked() {
-            // The displayed lines may be broken up; copy what was received.
-            let copy = if text.pretty.is_some() && !*raw {
-                lines.join("\n")
-            } else {
-                String::from_utf8_lossy(&response.body).into_owned()
-            };
-            ui.copy_text(copy);
-        }
-        if ui.button("Save…").clicked() {
-            commands.push(Command::SaveReply);
-        }
-    });
-    ui.add_space(6.0);
-    if text.binary {
-        ui.weak(format!("{} of binary data.", size(response.body.len())));
-        return;
+            if ui.rect_contains_pointer(ui.clip_rect()) {
+                view.hovered = hovered;
+            }
+        });
+    if let Some(line) = toggle
+        && !view.folded.remove(&line)
+    {
+        view.folded.insert(line);
     }
-    let language = if *raw { Language::Plain } else { text.language };
-    theme::surface(theme::INPUT_DARK).show(ui, |ui| {
-        let digits = lines.len().to_string().len();
-        let height = syntax::CODE_SIZE + 4.0;
-        // Only the visible lines are laid out, so size does not matter.
-        ScrollArea::both()
-            .id_salt(("reply", id, *raw))
-            .auto_shrink(false)
-            .show_rows(ui, height, lines.len(), |ui, range| {
-                for index in range {
-                    ui.horizontal(|ui| {
-                        ui.set_height(height);
-                        ui.add_space(6.0);
-                        let number = RichText::new(format!("{:>digits$}", index + 1))
-                            .font(egui::FontId::monospace(syntax::CODE_SIZE))
-                            .color(theme::FAINT);
-                        ui.add(Label::new(number).selectable(false));
-                        ui.add_space(6.0);
-                        ui.add(
-                            Label::new(syntax::code(&lines[index], language))
-                                .wrap_mode(TextWrapMode::Extend),
-                        );
-                    });
-                }
-            });
-    });
 }
 
-fn list(ui: &mut Ui, rows: &[(String, String)], empty: &str) {
-    if rows.is_empty() {
-        ui.weak(empty);
-        return;
-    }
-    ScrollArea::vertical()
-        .id_salt(empty)
+fn folded_text(text: &BodyText, start: usize, end: usize, list: bool) -> String {
+    let within = &text.nodes[start + 1..end];
+    let count = within
+        .iter()
+        .enumerate()
+        .filter(|(at, node)| node.is_child(start) && node.start == start + 1 + at)
+        .count();
+    let noun = match (list, count) {
+        (true, 1) => "item",
+        (true, _) => "items",
+        (false, 1) => "field",
+        (false, _) => "fields",
+    };
+    format!(" {count} {noun} ")
+}
+
+/// Where the pointer is in the JSON.
+fn path(ui: &Ui, place: Rect, text: &BodyText, hovered: Option<usize>) {
+    let line = Stroke::new(1.0, colors().line);
+    ui.painter().hline(place.x_range(), place.top() + 0.5, line);
+    let shown = match hovered.filter(|line| *line < text.nodes.len()) {
+        Some(line) => text.path(line),
+        None => "Hover a line for its path. Click its text to copy it.".into(),
+    };
+    let at = place.left_center() + vec2(14.0, 0.0);
+    let font = theme::mono(12.0);
+    let width = place.width() - 28.0;
+    let color = colors().faint;
+    widgets::line(ui, at, Align2::LEFT_CENTER, &shown, font, color, width);
+}
+
+/// A list of objects as a table.
+fn grid(ui: &mut Ui, id: u64, grid: &Grid) {
+    let font = theme::mono(12.5);
+    let letter = ui.fonts_mut(|fonts| fonts.glyph_width(&font, ' '));
+    // The first rows decide about the widths; the rest is cut off if longer.
+    let widths: Vec<f32> = grid
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(column, name)| {
+            let cells = grid.rows.iter().take(200);
+            let longest = cells.map(|row| row[column].chars().count()).max();
+            let longest = longest.unwrap_or(0).max(name.chars().count() + 1);
+            (letter * longest as f32).clamp(40.0, 360.0) + 24.0
+        })
+        .collect();
+    let total: f32 = widths.iter().sum();
+    let line = Stroke::new(1.0, colors().line);
+    let row_height = theme::row_height() + 2.0;
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    ScrollArea::both()
+        .id_salt(("grid", id))
         .auto_shrink(false)
-        .show(ui, |ui| table(ui, rows));
+        .show_rows(ui, row_height, grid.rows.len() + 1, |ui, range| {
+            let width = total.max(ui.available_width());
+            let left = ui.max_rect().left();
+            for row in range {
+                let size = vec2(width, row_height);
+                let (place, response) = ui.allocate_exact_size(size, Sense::hover());
+                // The heading stays in place, on top of the first row.
+                let Some(cells) = row.checked_sub(1).map(|row| &grid.rows[row]) else {
+                    continue;
+                };
+                if response.contains_pointer() {
+                    theme::hovered(ui, place, 0.0);
+                }
+                let mut x = left;
+                for (cell, width) in cells.iter().zip(&widths) {
+                    let at = pos2(x, place.top());
+                    let place = Rect::from_min_size(at, vec2(*width, row_height));
+                    let mut job = syntax::code(cell, Language::Json);
+                    for section in &mut job.sections {
+                        section.format.font_id = font.clone();
+                    }
+                    let inside = place.shrink2(vec2(12.0, 0.0));
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt((row, x as i32))
+                            .max_rect(inside)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.add(Label::new(job).truncate());
+                    x += width;
+                }
+                ui.painter()
+                    .hline(place.x_range(), place.bottom() - 0.5, line);
+            }
+            let top = ui.clip_rect().top();
+            let head = Rect::from_min_size(pos2(left, top), vec2(width, row_height));
+            ui.painter().rect_filled(head, 0.0, colors().side);
+            ui.painter()
+                .hline(head.x_range(), head.bottom() - 0.5, line);
+            let mut x = left;
+            for (name, width) in grid.columns.iter().zip(&widths) {
+                let at = pos2(x + 12.0, head.center().y);
+                let font = theme::bold(12.0);
+                let color = colors().ink;
+                widgets::line(ui, at, Align2::LEFT_CENTER, name, font, color, width - 14.0);
+                x += width;
+            }
+        });
 }
 
+/// Names and values, each value wrapped in its column.
 pub(crate) fn table(ui: &mut Ui, rows: &[(String, String)]) {
+    let names = (ui.available_width() * 0.3).clamp(90.0, 220.0);
     for (name, value) in rows {
         ui.horizontal_top(|ui| {
-            ui.allocate_ui(vec2(200.0, 18.0), |ui| {
-                ui.set_width(200.0);
-                ui.add(Label::new(RichText::new(name).color(theme::MUTED)).truncate());
+            ui.allocate_ui(vec2(names, 18.0), |ui| {
+                ui.set_width(names);
+                let name = RichText::new(name).monospace().color(colors().key);
+                ui.add(Label::new(name).truncate());
             });
-            ui.add(Label::new(RichText::new(value).monospace()).wrap());
+            let value = RichText::new(value).monospace().color(colors().ink);
+            ui.add(Label::new(value).wrap());
         });
-        ui.add_space(3.0);
+        ui.add_space(7.0);
     }
 }
 
 fn test_results(ui: &mut Ui, reply: &Exchange) {
     if reply.tests.is_empty() && reply.script_errors.is_empty() {
-        ui.weak("No tests ran.");
+        nothing(ui, "No tests ran.");
         return;
     }
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for error in &reply.script_errors {
-            result(ui, "Error", theme::ERROR, error, None);
-        }
-        for test in &reply.tests {
-            let (mark, color) = match &test.failure {
-                Some(_) => ("Fail", theme::ERROR),
-                None if test.skipped => ("Skip", theme::MUTED),
-                None => ("Pass", theme::GOOD),
-            };
-            let failure = test
-                .failure
-                .as_ref()
-                .map(|failure| failure.message.as_str());
-            result(ui, mark, color, &test.name, failure);
-        }
-    });
-}
-
-fn result(ui: &mut Ui, mark: &str, color: egui::Color32, text: &str, detail: Option<&str>) {
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui(vec2(36.0, 18.0), |ui| {
-            ui.set_width(36.0);
-            ui.label(RichText::new(mark).color(color).strong());
-        });
-        ui.vertical(|ui| {
-            ui.add(Label::new(text).wrap());
-            if let Some(detail) = detail {
-                ui.add(Label::new(RichText::new(detail).color(theme::MUTED)).wrap());
+    ScrollArea::vertical()
+        .id_salt("tests")
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let colors = colors();
+            for error in &reply.script_errors {
+                result(ui, Icon::Cross, colors.bad, error, None, "script error");
+            }
+            for test in &reply.tests {
+                let (icon, color, note) = match &test.failure {
+                    Some(_) => (Icon::Cross, colors.bad, "failed"),
+                    None if test.skipped => (Icon::Chevron, colors.faint, "skipped"),
+                    None => (Icon::Check, colors.ok, "passed"),
+                };
+                let failure = test
+                    .failure
+                    .as_ref()
+                    .map(|failure| failure.message.as_str());
+                result(ui, icon, color, &test.name, failure, note);
             }
         });
-    });
-    ui.add_space(5.0);
+}
+
+fn result(
+    ui: &mut Ui,
+    icon: Icon,
+    color: egui::Color32,
+    text: &str,
+    detail: Option<&str>,
+    note: &str,
+) {
+    let shown = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(16, 8))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let (place, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
+                icons::paint(ui.painter(), place.center(), 16.0, icon, color);
+                let width = ui.available_width() - 80.0;
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.add(Label::new(RichText::new(text).color(colors().ink)).wrap());
+                    if let Some(detail) = detail {
+                        ui.add_space(2.0);
+                        let detail = RichText::new(detail).monospace().color(colors().dim);
+                        ui.add(Label::new(detail).wrap());
+                    }
+                });
+                let note = RichText::new(note).font(theme::mono(11.5));
+                ui.label(note.color(colors().faint));
+            });
+        });
+    let rect = shown.response.rect;
+    let line = Stroke::new(1.0, colors().line);
+    ui.painter()
+        .hline(ui.max_rect().x_range(), rect.bottom() - 0.5, line);
 }
 
 fn console(ui: &mut Ui, reply: &Exchange) {
@@ -319,24 +622,31 @@ fn console(ui: &mut Ui, reply: &Exchange) {
         .filter(|line| line.level != "sent")
         .peekable();
     if lines.peek().is_none() {
-        ui.weak("Scripts wrote nothing to the console.");
+        nothing(ui, "Scripts wrote nothing to the console.");
         return;
     }
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+    scrolled(ui, |ui| {
         for line in lines {
             let text = RichText::new(&line.text).monospace();
             ui.add(Label::new(text.color(theme::level_color(&line.level))).wrap());
-            ui.add_space(3.0);
+            ui.add_space(5.0);
         }
     });
 }
 
 /// What was sent, and where the time went.
 fn details(ui: &mut Ui, reply: &Exchange) {
-    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+    let heading = |ui: &mut Ui, text: &str| {
+        ui.label(
+            RichText::new(text)
+                .font(theme::bold(13.0))
+                .color(colors().ink),
+        );
+        ui.add_space(7.0);
+    };
+    scrolled(ui, |ui| {
         if let Some(response) = &reply.response {
-            ui.label(RichText::new("Timing").color(theme::BRIGHT));
-            ui.add_space(4.0);
+            heading(ui, "Timing");
             let timings = &response.timings;
             let rows = [
                 ("Name lookup", timings.dns),
@@ -355,8 +665,7 @@ fn details(ui: &mut Ui, reply: &Exchange) {
             table(ui, &rows);
             if !response.redirects.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new("Redirects").color(theme::BRIGHT));
-                ui.add_space(4.0);
+                heading(ui, "Redirects");
                 let rows: Vec<_> = response
                     .redirects
                     .iter()
@@ -369,8 +678,7 @@ fn details(ui: &mut Ui, reply: &Exchange) {
         let Some(request) = &reply.request else {
             return;
         };
-        ui.label(RichText::new("Request as sent").color(theme::BRIGHT));
-        ui.add_space(4.0);
+        heading(ui, "Request as sent");
         let mut lines = vec![(request.method.clone(), request.url.to_string())];
         if let Some(response) = &reply.response {
             lines.push(("Protocol".into(), response.version.into()));
@@ -378,8 +686,8 @@ fn details(ui: &mut Ui, reply: &Exchange) {
         table(ui, &lines);
         if !request.unresolved.is_empty() {
             let names = request.unresolved.join(", ");
-            ui.colored_label(theme::ERROR, format!("Variables without a value: {names}"));
-            ui.add_space(3.0);
+            ui.colored_label(colors().bad, format!("Variables without a value: {names}"));
+            ui.add_space(7.0);
         }
         table(ui, &request.headers);
         if let Some(body) = &request.body {
@@ -395,5 +703,27 @@ fn size(bytes: usize) -> String {
         0..1024 => format!("{bytes} B"),
         1024..1_048_576 => format!("{:.1} KB", bytes as f64 / 1024.0),
         _ => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_lines_are_left_out() {
+        let text = BodyText::new(None, br#"{"a":[1,2],"b":{"c":[3]},"d":4}"#);
+        // 0 { 1 a[ 2 3 4] 5 b{ 6 c[ 7 8] 9} 10 d 11 }
+        let shown = |folded: &[usize]| {
+            let folds = Folds::new(&text, &folded.iter().copied().collect());
+            let rows = text.nodes.len() - folds.hidden;
+            (0..rows).map(|row| folds.line(row)).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&[]), (0..12).collect::<Vec<_>>());
+        assert_eq!(shown(&[1]), [0, 1, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(shown(&[1, 5, 6]), [0, 1, 5, 10, 11]);
+        assert_eq!(shown(&[0, 6]), [0]);
+        assert_eq!(folded_text(&text, 1, 4, true), " 2 items ");
+        assert_eq!(folded_text(&text, 5, 9, false), " 1 field ");
     }
 }

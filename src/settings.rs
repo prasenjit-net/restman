@@ -27,6 +27,36 @@ pub(crate) struct Settings {
     /// PEM file with further certificate authorities; empty for none.
     pub(crate) extra_roots: String,
     pub(crate) certificates: Vec<Certificate>,
+    pub(crate) appearance: Appearance,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Appearance {
+    pub(crate) theme: ThemeChoice,
+    /// Higher rows.
+    pub(crate) roomy: bool,
+    /// Dividers, rows and the Send button react to the pointer.
+    pub(crate) pointer_light: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            theme: ThemeChoice::default(),
+            roomy: false,
+            pointer_light: true,
+        }
+    }
 }
 
 /// A client certificate as typed.
@@ -60,6 +90,7 @@ impl Default for Settings {
             proxy_bypass: String::new(),
             extra_roots: String::new(),
             certificates: Vec::new(),
+            appearance: Appearance::default(),
         }
     }
 }

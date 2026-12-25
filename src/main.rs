@@ -23,6 +23,11 @@ fn main() -> ExitCode {
         Some(cli::Command::Run(args)) => return runner::run(&args),
         Some(cli::Command::Licenses) => {
             println!("{}", restman_engine::SANDBOX_LICENSE);
+            println!(
+                "{}",
+                include_str!("../assets/fonts/SchibstedGrotesk-OFL.txt")
+            );
+            println!("{}", include_str!("../assets/fonts/CommitMono-OFL.txt"));
             return ExitCode::SUCCESS;
         }
         None => {}

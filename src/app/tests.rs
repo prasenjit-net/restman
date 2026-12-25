@@ -13,11 +13,17 @@ const SHOP: &str = concat!(
 );
 
 fn window(app: RestmanApp) -> Harness<'static, RestmanApp> {
+    sized_window(app, [1280.0, 760.0])
+}
+
+fn sized_window(app: RestmanApp, size: [f32; 2]) -> Harness<'static, RestmanApp> {
     let mut harness = Harness::builder()
-        .with_size([1280.0, 760.0])
+        .with_size(size)
+        .with_context_setup(|ctx| {
+            crate::platform::configure_fonts(ctx);
+            crate::ui::theme::configure_ui(ctx);
+        })
         .build_ui_state(|ui, app: &mut RestmanApp| app.show(ui), app);
-    crate::platform::configure_fonts(&harness.ctx);
-    crate::ui::theme::configure_ui(&harness.ctx);
     harness.run();
     harness
 }
@@ -42,6 +48,12 @@ fn click_in_reply(harness: &mut Harness<'_, RestmanApp>, label: &str) {
         .max_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
     lowest.unwrap().click();
     harness.run_steps(3);
+}
+
+/// The request as code, in the pane on the right.
+fn code(harness: &Harness<'_, RestmanApp>) -> String {
+    let preview = harness.state().preview.as_ref();
+    preview.unwrap().code.clone().unwrap()
 }
 
 fn command(harness: &mut Harness<'_, RestmanApp>, key: Key) {
@@ -223,7 +235,8 @@ fn script_variables_last_for_the_session_unless_kept() {
         "scripts do not touch files"
     );
 
-    click(&mut harness, "Edit");
+    click(&mut harness, "Environments");
+    click(&mut harness, "Edit Dev");
     harness.get_by_label("Set by scripts");
     screenshot(&mut harness, "environment");
     click(&mut harness, "Keep");
@@ -499,16 +512,13 @@ fn curl_commands_are_imported_and_exported() {
     let top = harness.get_by_label("Send").rect().top();
     assert!(top < 200.0, "the message pushes the request away: {top}");
 
-    click(&mut harness, "Code");
     screenshot(&mut harness, "code");
-    let Some(Dialog::Code { text, .. }) = &harness.state().dialog else {
-        panic!("no code shown")
-    };
+    let text = code(&harness);
     assert!(text.contains("--data-raw '{\"a\":1}'"), "{text}");
     click(&mut harness, "Python");
-    harness.get_by_label("Copy").click();
-    harness.run_steps(3);
-    assert!(harness.state().dialog.is_none());
+    assert!(code(&harness).starts_with("import requests"));
+    click(&mut harness, "Copy code");
+    harness.get_by_label("Python copied");
 
     // Pasted into an empty address, a command fills in the whole request.
     command_key_n_then_paste(&mut harness, command);
@@ -548,7 +558,10 @@ fn history_reopens_requests_as_they_were() {
         harness.state().collection.as_ref().unwrap().file.path,
         Some(path.clone())
     );
-    click(&mut harness, "History");
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::Tab, "History")
+        .click();
+    harness.run_steps(3);
     screenshot(&mut harness, "history");
     click(&mut harness, "{{base}}/a");
     command(&mut harness, Key::Enter);
@@ -728,12 +741,8 @@ fn a_token_is_requested_from_the_auth_editor() {
     let received = server.received();
     assert_eq!(received.len(), 2, "the token is used again");
     assert_eq!(received[1].header("authorization"), Some("Bearer t0k"));
-    click(&mut harness, "Code");
-    let Some(Dialog::Code { text, .. }) = &harness.state().dialog else {
-        panic!("no code shown")
-    };
+    let text = code(&harness);
     assert!(text.contains("Bearer t0k"), "{text}");
-    click(&mut harness, "Cancel");
     click(&mut harness, "Forget token");
     assert!(harness.query_by_label_contains("Token received").is_none());
 
@@ -769,12 +778,17 @@ fn settings_apply_to_requests_and_are_kept() {
     let ctx = harness.ctx.clone();
     harness.state_mut().apply(Command::AskSettings, &ctx);
     harness.run_steps(3);
-    click(&mut harness, "This one");
-    click(&mut harness, "Add client certificate");
+    for label in ["This one", "Add client certificate"] {
+        harness.get_by_label(label).scroll_to_me();
+        harness.run();
+        click(&mut harness, label);
+    }
     harness.run();
-    harness
-        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Address")
-        .click();
+    let role = egui::accesskit::Role::TextInput;
+    let address = harness.get_by_role_and_label(role, "Address");
+    address.scroll_to_me();
+    harness.run();
+    harness.get_by_role_and_label(role, "Address").click();
     harness.run_steps(3);
     harness.event(egui::Event::Text(proxy.url()));
     harness.run_steps(3);
@@ -788,4 +802,227 @@ fn settings_apply_to_requests_and_are_kept() {
     command(&mut harness, Key::Enter);
     wait_for_reply(&mut harness);
     assert_eq!(proxy.received()[0].target, "http://unknown.invalid/a");
+}
+
+/// A list of objects, in a collection with some folders and an environment.
+fn showcase(directory: &Path, size: [f32; 2]) -> Harness<'static, RestmanApp> {
+    let body = json!({
+        "data": [
+            {"id": "shp_7Kd2", "status": "in_transit", "destination": "Rotterdam, NL", "weight": 412.5},
+            {"id": "shp_7Kd9", "status": "in_transit", "destination": "Oakland, US", "weight": 1280},
+            {"id": "shp_7Kf1", "status": "customs_hold", "destination": "Gdańsk, PL", "eta": null}
+        ],
+        "page": {"limit": 4, "total": 1386, "next": "shp_7Kg4"}
+    });
+    let body = body.to_string();
+    let server = Server::start(move |_| {
+        std::thread::sleep(Duration::from_millis(30));
+        Reply::new("200 OK", body.as_str()).header("Content-Type", "application/json")
+    });
+    let request = |method: &str, name: &str| json!({"name": name, "request": {"method": method, "url": "{{base}}/v2/shipments"}});
+    let tests = "pm.test('Status code is 200', () => pm.response.to.have.status(200));\n\
+                 pm.test('Has data', () => pm.expect(pm.response.json().data).to.be.an('array'));";
+    let items = json!([
+        {"name": "Shipments", "item": [
+            {"name": "List shipments", "event": [script("test", tests)], "request": {
+                "method": "GET",
+                "header": [{"key": "Accept", "value": "application/json"}],
+                "url": {
+                    "raw": "{{base}}/v2/shipments?status=in_transit&limit=4",
+                    "host": ["{{base}}"], "path": ["v2", "shipments"],
+                    "query": [
+                        {"key": "status", "value": "in_transit", "description": "Filter by state"},
+                        {"key": "limit", "value": "4", "description": "Page size, 100 at most"},
+                        {"key": "carrier", "value": "norrland", "disabled": true,
+                         "description": "Only this carrier"}
+                    ]
+                }}},
+            request("GET", "Get shipment"),
+            {"name": "Create shipment", "request": {
+                "method": "POST", "url": "{{base}}/v2/shipments",
+                "body": {"mode": "raw", "options": {"raw": {"language": "json"}},
+                    "raw": "{\n  \"carrier\": \"Tidewater Rail\",\n  \"weight\": 240,\n  \"fragile\": false\n}"}}},
+            request("PATCH", "Update destination"),
+            request("DELETE", "Cancel shipment")
+        ]},
+        {"name": "Carriers", "item": [request("GET", "List carriers"), request("PUT", "Replace")]}
+    ]);
+    let path = directory.join("shipping.json");
+    let collection = json!({
+        "info": {"name": "Shipping API", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "item": items
+    });
+    fs::write(&path, collection.to_string()).unwrap();
+    let environment = directory.join("staging.json");
+    let values = json!([
+        {"key": "base", "value": server.url(), "enabled": true},
+        {"key": "requestId", "value": "stg-8812", "enabled": true}
+    ]);
+    let content = json!({"name": "Staging", "values": values});
+    fs::write(&environment, content.to_string()).unwrap();
+    let mut app = RestmanApp::default();
+    app.open(path);
+    app.open_environment(environment);
+    let mut harness = sized_window(app, size);
+    let ctx = harness.ctx.clone();
+    let folder = Command::ToggleFolder(vec![0]);
+    harness.state_mut().apply(folder, &ctx);
+    for path in [vec![0, 2], vec![0, 0]] {
+        let subject = Subject::Item(path);
+        let command = Command::Show {
+            subject,
+            preview: false,
+        };
+        harness.state_mut().apply(command, &ctx);
+    }
+    harness.run_steps(2);
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    harness
+}
+
+fn wait(harness: &mut Harness<'_, RestmanApp>) {
+    harness.run_steps(6);
+}
+
+#[test]
+fn a_reply_can_be_folded_and_tabulated() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1440.0, 900.0]);
+    screenshot(&mut harness, "showcase");
+    assert_eq!(
+        harness
+            .state()
+            .preview
+            .as_ref()
+            .unwrap()
+            .code
+            .as_ref()
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    click(&mut harness, "Collapse $.data[0]");
+    harness.get_by_label("Expand $.data[0]");
+    assert_eq!(harness.state().tabs[1].reply_view.folded.len(), 1);
+    screenshot(&mut harness, "folded");
+    click(&mut harness, "Table");
+    harness.get_by_label("\"Gdańsk, PL\"");
+    screenshot(&mut harness, "table");
+    command(&mut harness, Key::Backslash);
+    click(&mut harness, "Pretty");
+    wait(&mut harness);
+    screenshot(&mut harness, "across");
+    assert!(harness.state().layout.across);
+    // Another reply starts unfolded.
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    assert!(harness.state().tabs[1].reply_view.folded.is_empty());
+}
+
+#[test]
+fn panes_and_theme_can_be_switched() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1440.0, 900.0]);
+    click(&mut harness, "Switch theme");
+    assert_eq!(
+        harness.state().settings.appearance.theme,
+        ThemeChoice::Light
+    );
+    click(&mut harness, "Environments");
+    click(&mut harness, "Values of Staging");
+    command(&mut harness, Key::J);
+    wait(&mut harness);
+    screenshot(&mut harness, "light");
+    harness.get_by_label("Value of requestId");
+    command(&mut harness, Key::I);
+    command(&mut harness, Key::B);
+    assert!(harness.query_by_label("Values of Staging").is_none());
+    assert!(harness.query_by_label("Copy code").is_none());
+    wait(&mut harness);
+    screenshot(&mut harness, "bare");
+    command(&mut harness, Key::Comma);
+    wait(&mut harness);
+    screenshot(&mut harness, "appearance");
+    click(&mut harness, "Dark");
+    assert_eq!(harness.state().settings.appearance.theme, ThemeChoice::Dark);
+    assert!(harness.state().dialog.is_some(), "applies at once");
+}
+
+#[test]
+fn a_small_window_shows_one_side_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [760.0, 500.0]);
+    wait(&mut harness);
+    screenshot(&mut harness, "small");
+    assert!(harness.query_by_label("Filter requests").is_none());
+    command(&mut harness, Key::B);
+    harness.get_by_label("Filter requests");
+    assert!(!harness.state().layout.code);
+    screenshot(&mut harness, "small-sidebar");
+}
+
+#[test]
+fn the_palette_finds_requests_and_commands() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1440.0, 900.0]);
+    command(&mut harness, Key::K);
+    harness.event(egui::Event::Text("ship".into()));
+    harness.run_steps(3);
+    screenshot(&mut harness, "palette");
+    harness.key_press(Key::ArrowDown);
+    harness.run_steps(2);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let app = harness.state();
+    assert!(app.finder.is_none());
+    assert_eq!(app.tabs[app.active].subject, Subject::Item(vec![0, 1]));
+
+    command(&mut harness, Key::K);
+    harness.event(egui::Event::Text("> togco".into()));
+    harness.run_steps(3);
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    assert!(harness.state().layout.console);
+    command(&mut harness, Key::K);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+    assert!(harness.state().finder.is_none());
+}
+
+#[test]
+fn the_tree_can_be_searched_and_folded() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1280.0, 760.0]);
+    assert!(harness.query_by_label("List carriers").is_none());
+    harness.get_by_label("Filter requests").click();
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("carr".into()));
+    harness.run_steps(3);
+    harness.get_by_label("List carriers");
+    assert!(harness.query_by_label("Get shipment").is_none());
+    click(&mut harness, "Clear the filter");
+    harness.get_by_label("Get shipment");
+    click(&mut harness, "Fold or unfold the collection");
+    assert!(harness.query_by_label("Get shipment").is_none());
+}
+
+#[test]
+fn tabs_can_be_put_in_another_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1280.0, 760.0]);
+    let from = harness.get_by_label("List shipments tab").rect().center();
+    let to = harness.get_by_label("Create shipment tab").rect().center();
+    harness.drag_at(from);
+    harness.run_steps(2);
+    harness.hover_at(from - egui::vec2(12.0, 0.0));
+    harness.run_steps(2);
+    harness.hover_at(to);
+    harness.run_steps(2);
+    harness.drop_at(to);
+    harness.run_steps(3);
+    let app = harness.state();
+    assert_eq!(app.tabs[0].subject, Subject::Item(vec![0, 0]));
+    assert_eq!(app.active, 0);
 }

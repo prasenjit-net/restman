@@ -9,24 +9,27 @@ use eframe::egui::{
 use restman_engine::{Variables, references};
 use std::sync::Arc;
 
-pub(crate) const CODE_SIZE: f32 = 12.5;
+pub(crate) const CODE_SIZE: f32 = 13.0;
+pub(crate) const LINE_HEIGHT: f32 = 21.0;
 
 fn token_color(token: Token) -> Color32 {
+    let colors = theme::colors();
     match token {
-        Token::Plain => theme::TEXT,
-        Token::Key => Color32::from_rgb(156, 220, 254),
-        Token::Text => Color32::from_rgb(206, 145, 120),
-        Token::Number => Color32::from_rgb(181, 206, 168),
-        Token::Keyword => Color32::from_rgb(86, 156, 214),
-        Token::Comment => Color32::from_rgb(106, 153, 85),
-        Token::Reference => theme::REFERENCE,
+        Token::Plain => colors.ink,
+        Token::Key => colors.key,
+        Token::Text => colors.string,
+        Token::Number => colors.number,
+        Token::Keyword => colors.keyword,
+        Token::Comment => colors.comment,
+        Token::Reference => colors.accent_text,
     }
 }
 
 pub(crate) fn code(text: &str, language: Language) -> LayoutJob {
     let mut job = LayoutJob::default();
     for (range, token) in tokens(text, language) {
-        let format = TextFormat::simple(FontId::monospace(CODE_SIZE), token_color(token));
+        let mut format = TextFormat::simple(FontId::monospace(CODE_SIZE), token_color(token));
+        format.line_height = Some(LINE_HEIGHT);
         job.append(&text[range], 0.0, format);
     }
     job
@@ -35,8 +38,8 @@ pub(crate) fn code(text: &str, language: Language) -> LayoutJob {
 #[derive(Default)]
 struct Highlighter;
 
-impl ComputerMut<(&str, Language), LayoutJob> for Highlighter {
-    fn compute(&mut self, (text, language): (&str, Language)) -> LayoutJob {
+impl ComputerMut<(&str, Language, bool), LayoutJob> for Highlighter {
+    fn compute(&mut self, (text, language, _light): (&str, Language, bool)) -> LayoutJob {
         code(text, language)
     }
 }
@@ -51,7 +54,7 @@ pub(crate) fn code_layouter(
             memory
                 .caches
                 .cache::<FrameCache<LayoutJob, Highlighter>>()
-                .get((text.as_str(), language))
+                .get((text.as_str(), language, theme::is_light()))
                 .clone()
         });
         job.wrap.max_width = width;
@@ -65,26 +68,57 @@ pub(crate) fn template_layouter(
     variables: &Variables,
     font: FontId,
 ) -> impl FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<egui::Galley> {
+    template(variables, font, false)
+}
+
+/// The same for addresses, with the query toned down.
+pub(crate) fn address_layouter(
+    variables: &Variables,
+    font: FontId,
+) -> impl FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<egui::Galley> {
+    template(variables, font, true)
+}
+
+fn template(
+    variables: &Variables,
+    font: FontId,
+    address: bool,
+) -> impl FnMut(&Ui, &dyn TextBuffer, f32) -> Arc<egui::Galley> {
     move |ui, text, _| {
+        let colors = theme::colors();
         let text = text.as_str();
+        let query = match text.find('?') {
+            Some(at) if address => at,
+            _ => text.len(),
+        };
         let mut job = LayoutJob::default();
-        let mut append = |part: &str, color| {
-            job.append(part, 0.0, TextFormat::simple(font.clone(), color));
+        let mut append = |part: &str, color, background| {
+            let mut format = TextFormat::simple(font.clone(), color);
+            format.background = background;
+            job.append(part, 0.0, format);
+        };
+        let plain = |append: &mut dyn FnMut(&str, Color32, Color32), start: usize, end: usize| {
+            let middle = query.clamp(start, end);
+            append(&text[start..middle], colors.ink, Color32::TRANSPARENT);
+            append(&text[middle..end], colors.dim, Color32::TRANSPARENT);
         };
         let mut position = 0;
         for (start, end) in references(text) {
             let name = &text[start + 2..end - 2];
             let known = variables.get(name).is_some() || name.starts_with('$');
-            append(&text[position..start], theme::TEXT);
-            let color = if known {
-                theme::REFERENCE
+            plain(&mut append, position, start);
+            if known {
+                append(&text[start..end], colors.accent_text, colors.selected);
             } else {
-                theme::ERROR
-            };
-            append(&text[start..end], color);
+                append(
+                    &text[start..end],
+                    colors.bad,
+                    colors.bad.gamma_multiply(0.13),
+                );
+            }
             position = end;
         }
-        append(&text[position..], theme::TEXT);
+        plain(&mut append, position, text.len());
         // An empty job would have no height for the cursor.
         job.break_on_newline = false;
         ui.fonts_mut(|fonts| fonts.layout_job(job))

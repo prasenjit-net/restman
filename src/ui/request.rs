@@ -1,8 +1,11 @@
 //! Editors for a request, a folder and the collection.
 use super::{
-    Session,
-    fields::{self, AuthContext, Table},
-    syntax, theme,
+    Page,
+    fields::{self, AuthContext, Table, padded},
+    icons::{self, Icon},
+    syntax,
+    theme::{self, colors},
+    widgets,
 };
 use crate::{
     app::{Command, OpenCollection, Section, Subject, Tab, keep_in_collection},
@@ -11,8 +14,8 @@ use crate::{
     sender::changes,
 };
 use eframe::egui::{
-    self, Button, Color32, ComboBox, FontId, Id, Key, Layout, RichText, ScrollArea, TextEdit, Ui,
-    vec2,
+    self, Align2, ComboBox, Id, Key, Popup, RichText, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
 use restman_collection::{
     Body, Event, FileBody, FormParam, Item, RequestItem, RequestSpec, Url, display_value,
@@ -24,120 +27,249 @@ use serde_json::{Value, json};
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
+/// Where something is, with its name, which can be edited.
+pub(crate) fn crumbs(
+    ui: &mut Ui,
+    id: Id,
+    within: &[String],
+    name: &mut String,
+    buttons: impl FnOnce(&mut Ui),
+) -> bool {
+    ui.add_space(6.0);
+    widgets::row(ui, 26.0, |ui| {
+        ui.add_space(14.0);
+        ui.spacing_mut().item_spacing.x = 5.0;
+        // The name comes first where there is not enough room for all.
+        let share = (ui.available_width() - 260.0).max(0.0) / within.len().max(1) as f32;
+        for name in within {
+            let font = theme::sans(12.0);
+            let width = widgets::text_width(ui, name, font.clone()) + 1.0;
+            let size = vec2(width.min(share.max(24.0)), 20.0);
+            let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+            let at = place.left_center();
+            widgets::line(
+                ui,
+                at,
+                Align2::LEFT_CENTER,
+                name,
+                font,
+                colors().faint,
+                size.x,
+            );
+            let (place, _) = ui.allocate_exact_size(vec2(11.0, 20.0), Sense::hover());
+            let color = colors().faint;
+            icons::paint(ui.painter(), place.center(), 11.0, Icon::Chevron, color);
+        }
+        widgets::rest(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(12.0);
+            buttons(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let font = theme::bold(12.5);
+                let width = widgets::text_width(ui, name, font.clone()) + 14.0;
+                let edit = TextEdit::singleline(name)
+                    .id(id.with("name"))
+                    .font(font)
+                    .background_color(egui::Color32::TRANSPARENT)
+                    .margin(vec2(4.0, 2.0))
+                    .min_size(vec2(0.0, 22.0))
+                    .align(Align2::LEFT_CENTER)
+                    .desired_width(width.clamp(60.0, ui.available_width().max(60.0)))
+                    .hint_text("Untitled");
+                // The border only shows when there is something to do with it.
+                let widgets = &mut ui.visuals_mut().widgets;
+                widgets.inactive.bg_stroke = Stroke::NONE;
+                widgets.hovered.bg_stroke.color = colors().line;
+                theme::named(ui.add(edit), "Name").changed()
+            })
+            .inner
+        })
+    })
+}
+
 /// The request's name, method and address.
 pub(crate) fn address(
     ui: &mut Ui,
     tab: &Tab,
     item: &mut RequestItem,
-    variables: &Variables,
+    page: &Page,
     commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("request", tab.id));
-    let mut changed = false;
     let mut name = item.name.clone().unwrap_or_default();
-    let row = vec2(ui.available_width(), 24.0);
-    ui.allocate_ui_with_layout(row, Layout::right_to_left(egui::Align::Center), |ui| {
-        if ui
-            .button("Code")
-            .on_hover_text("The request as cURL, JavaScript or Python")
-            .clicked()
-        {
-            commands.push(Command::ShowCode);
+    let across = page.layout.across;
+    let mut changed = crumbs(ui, id, &page.within, &mut name, |ui| {
+        let (icon, action) = if across {
+            (Icon::Rows, "Put the response below the request")
+        } else {
+            (Icon::Columns, "Put request and response side by side")
+        };
+        if widgets::small_icon(ui, icon, action).clicked() {
+            commands.push(Command::ToggleAcross);
         }
-        let edit = TextEdit::singleline(&mut name)
-            .id(id.with("name"))
-            .font(FontId::proportional(16.0))
-            .background_color(Color32::TRANSPARENT)
-            .margin(vec2(2.0, 4.0))
-            .desired_width(f32::INFINITY)
-            .hint_text("Untitled request");
-        if theme::named(ui.add(edit), "Name").changed() {
-            item.name = Some(name);
-            changed = true;
+        if widgets::small_icon(ui, Icon::Save, "Save this file").clicked() {
+            commands.push(Command::Save);
         }
     });
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        let height = 30.0;
-        ui.spacing_mut().interact_size.y = height;
-        let method = item.request.method().to_owned();
-        let combo = ComboBox::from_id_salt(id.with("method"))
-            .width(92.0)
-            .selected_text(
-                RichText::new(&method)
-                    .monospace()
-                    .color(theme::method_color(&method)),
-            )
-            .show_ui(ui, |ui| {
-                for option in METHODS {
-                    let text = RichText::new(option)
-                        .monospace()
-                        .color(theme::method_color(option));
-                    if ui.selectable_label(method == option, text).clicked() && method != option {
-                        item.request.full_mut().method = Some(option.into());
-                        changed = true;
-                    }
-                }
-            });
-        theme::named(combo.response, "Method");
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+    if changed {
+        item.name = Some(name);
+    }
+    ui.add_space(5.0);
+    widgets::row(ui, 38.0, |ui| {
+        ui.add_space(14.0);
+        ui.spacing_mut().item_spacing.x = 8.0;
+        widgets::rest(ui, |ui| {
+            ui.add_space(14.0);
             let sending = tab.pending.is_some();
-            let (label, color) = if sending {
-                ("Cancel", None)
+            let key = if cfg!(target_os = "macos") {
+                "⌘↵"
             } else {
-                ("Send", Some(theme::STATUS))
+                "Ctrl ↵"
             };
-            let mut button = Button::new(RichText::new(label).size(13.5).color(theme::BRIGHT));
-            if let Some(color) = color {
-                button = button.fill(color);
-            }
-            let clicked = ui.add_sized(vec2(84.0, height), button).clicked();
-            let mut url = url_of(&item.request);
-            let mut text = url.edit_text();
-            let font = FontId::monospace(13.0);
-            let mut layouter = syntax::template_layouter(variables, font.clone());
-            let field = ui.add_sized(
-                vec2(ui.available_width(), height),
-                TextEdit::singleline(&mut text)
-                    .id(id.with("url"))
-                    .font(font)
-                    .margin(vec2(8.0, 7.0))
-                    .hint_text(
-                        RichText::new("https://… or {{base}}/path, or paste a cURL command")
-                            .color(theme::FAINT),
-                    )
-                    .layouter(&mut layouter),
-            );
-            let field = theme::named(field, "URL");
-            if field.changed() {
-                // The field drops line breaks; look at what was pasted.
-                let pasted = ui.input(|input| {
-                    input.events.iter().find_map(|event| match event {
-                        egui::Event::Paste(text) => import_curl(text).ok(),
-                        _ => None,
-                    })
+            if widgets::send_button(ui, sending, key).clicked() {
+                commands.push(if sending {
+                    Command::Cancel
+                } else {
+                    Command::Send
                 });
-                match pasted.filter(|_| url.edit_text().is_empty()) {
-                    Some(imported) => {
-                        item.request = imported.item.request;
-                        item.extra.extend(imported.item.extra);
-                    }
-                    None => {
-                        url.set_text(&text);
-                        item.request.full_mut().url = Some(url);
-                    }
-                }
-                changed = true;
             }
-            let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            if clicked && sending {
-                commands.push(Command::Cancel);
-            } else if clicked || entered {
-                commands.push(Command::Send);
-            }
+            changed |= field(ui, id, item, page.variables, commands);
         });
     });
+    ui.add_space(3.0);
+    let size = vec2(ui.available_width(), 18.0);
+    let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+    let at = place.left_center() + vec2(16.0, 0.0);
+    let font = theme::mono(11.5);
+    let width = size.x - 32.0;
+    let color = colors().faint;
+    widgets::line(
+        ui,
+        at,
+        Align2::LEFT_CENTER,
+        page.address,
+        font,
+        color,
+        width,
+    );
+    ui.add_space(3.0);
     changed
+}
+
+/// The method and the address, in one frame.
+fn field(
+    ui: &mut Ui,
+    id: Id,
+    item: &mut RequestItem,
+    variables: &Variables,
+    commands: &mut Vec<Command>,
+) -> bool {
+    let mut changed = false;
+    let size = vec2(ui.available_width(), 38.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let method = item.request.method().to_owned();
+    let color = theme::method_color(&method);
+    let focused = ui.memory(|memory| memory.has_focus(id.with("url")));
+    if focused {
+        let glow = Stroke::new(3.0, color.gamma_multiply(0.2));
+        ui.painter()
+            .rect_stroke(rect, 8.0, glow, StrokeKind::Outside);
+    }
+    let border = Stroke::new(1.0, if focused { color } else { colors().line });
+    ui.painter()
+        .rect(rect, 8.0, colors().side, border, StrokeKind::Inside);
+
+    let font = theme::mono_bold(12.5);
+    let width = 13.0 + widgets::text_width(ui, &method, font.clone()) + 30.0;
+    let left = rect.with_max_x(rect.left() + width);
+    let button = ui.interact(left, id.with("method"), Sense::click());
+    button.widget_info(|| {
+        WidgetInfo::labeled(egui::Role::ComboBox, true, format!("Method {method}"))
+    });
+    if button.hovered() || button.has_focus() {
+        let inside = left.shrink(1.0);
+        let corners = egui::CornerRadius {
+            nw: 7,
+            sw: 7,
+            ..Default::default()
+        };
+        ui.painter().rect_filled(inside, corners, colors().hover);
+    }
+    let at = pos2(left.left() + 13.0, left.center().y);
+    widgets::line(ui, at, Align2::LEFT_CENTER, &method, font, color, width);
+    let at = pos2(left.right() - 15.0, left.center().y);
+    icons::paint(ui.painter(), at, 12.0, Icon::Down, color);
+    let line = Stroke::new(1.0, colors().line);
+    ui.painter()
+        .vline(left.right(), rect.shrink(1.0).y_range(), line);
+    Popup::menu(&button).show(|ui| {
+        for option in METHODS {
+            if method_item(ui, option, option == method).clicked() && option != method {
+                item.request.full_mut().method = Some(option.into());
+                changed = true;
+            }
+        }
+    });
+
+    let place = rect.with_min_x(left.right() + 1.0).shrink(1.0);
+    let mut url = url_of(&item.request);
+    let mut text = url.edit_text();
+    let font = theme::mono(13.0);
+    let hint = RichText::new("https://… or {{base}}/path, or paste a cURL command")
+        .font(font.clone())
+        .color(colors().faint);
+    let mut layouter = syntax::address_layouter(variables, font.clone());
+    let edit = TextEdit::singleline(&mut text)
+        .id(id.with("url"))
+        .font(font)
+        .frame(egui::Frame::new().inner_margin(vec2(11.0, 0.0)))
+        .min_size(place.size())
+        .align(Align2::LEFT_CENTER)
+        .desired_width(place.width())
+        .hint_text(hint)
+        .layouter(&mut layouter);
+    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("url").max_rect(place));
+    let field = theme::named(child.add(edit), "URL");
+    if field.changed() {
+        // The field drops line breaks; look at what was pasted.
+        let pasted = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => import_curl(text).ok(),
+                _ => None,
+            })
+        });
+        match pasted.filter(|_| url.edit_text().is_empty()) {
+            Some(imported) => {
+                item.request = imported.item.request;
+                item.extra.extend(imported.item.extra);
+            }
+            None => {
+                url.set_text(&text);
+                item.request.full_mut().url = Some(url);
+            }
+        }
+        changed = true;
+    }
+    if field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
+        commands.push(Command::Send);
+    }
+    changed
+}
+
+fn method_item(ui: &mut Ui, method: &str, on: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(130.0, 29.0), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(egui::Role::MenuItemRadio, true, on, method));
+    if on || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 5.0, colors().selected);
+    }
+    let at = rect.left_center() + vec2(10.0, 0.0);
+    let color = theme::method_color(method);
+    let font = theme::mono_bold(12.0);
+    widgets::line(ui, at, Align2::LEFT_CENTER, method, font, color, 110.0);
+    if response.clicked() {
+        ui.close();
+    }
+    response
 }
 
 /// The sections of a request, with the selected one's editor.
@@ -145,15 +277,13 @@ pub(crate) fn sections(
     ui: &mut Ui,
     tab: &mut Tab,
     item: &mut RequestItem,
-    inherited: &str,
-    variables: &Variables,
-    session: &Session,
+    page: &Page,
     commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("request", tab.id));
     let subject = tab.subject.clone();
-    fields::sections(ui, &mut tab.section, &headings(item), theme::GOOD);
-    ui.add_space(8.0);
+    let variables = page.variables;
+    headline(ui, &mut tab.section, &headings(item));
     match tab.section {
         Section::Params | Section::Variables => scrolled(ui, |ui| params(ui, id, item, variables)),
         Section::Auth => scrolled(ui, |ui| {
@@ -162,11 +292,13 @@ pub(crate) fn sections(
                 RequestSpec::Url(_) => None,
             };
             let context = AuthContext {
-                inherited: Some(inherited),
+                inherited: Some(&page.inherited),
                 variables,
-                session,
+                session: page.session,
             };
-            let changed = fields::auth(ui, id.with("auth"), &mut auth, &context, commands);
+            let changed = padded(ui, |ui| {
+                fields::auth(ui, id.with("auth"), &mut auth, &context, commands)
+            });
             if changed {
                 item.request.full_mut().auth = auth;
             }
@@ -211,18 +343,29 @@ pub(crate) fn sections(
     }
 }
 
+/// The headings, which scroll sideways if there is no room for all.
+fn headline<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, headings: &[(T, &str, String)]) {
+    widgets::strip(ui, |ui| {
+        ScrollArea::horizontal()
+            .id_salt("headings")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| widgets::sections(ui, current, headings, colors().faint));
+            });
+    });
+}
+
 /// A folder's or (for the empty path) the collection's own settings.
 pub(crate) fn container(
     ui: &mut Ui,
     tab: &mut Tab,
     path: &ItemPath,
     open: &mut OpenCollection,
-    variables: &Variables,
-    shared: &Session,
+    page: &Page,
     commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("container", tab.id));
-    let inherited = (!path.is_empty()).then(|| inherited_text(open, path));
+    let variables = page.variables;
     let content = &mut open.file.document.content;
     let (name, auth, events) = match item_at_mut(&mut content.item, path) {
         Some(Item::Folder(folder)) => (&mut folder.name, &mut folder.auth, &mut folder.event),
@@ -233,19 +376,19 @@ pub(crate) fn container(
         ),
         _ => return false,
     };
-    let mut changed = false;
     let mut text = name.clone().unwrap_or_default();
-    let edit = TextEdit::singleline(&mut text)
-        .id(id.with("name"))
-        .font(FontId::proportional(16.0))
-        .background_color(Color32::TRANSPARENT)
-        .margin(vec2(2.0, 4.0))
-        .desired_width(f32::INFINITY);
-    if theme::named(ui.add(edit), "Name").changed() {
+    let mut changed = crumbs(ui, id, &page.within, &mut text, |ui| {
+        if widgets::small_icon(ui, Icon::Save, "Save this file").clicked() {
+            commands.push(Command::Save);
+        }
+        if widgets::small_icon(ui, Icon::Run, "Run these requests").clicked() {
+            commands.push(Command::SetUpRun(path.clone()));
+        }
+    });
+    if changed {
         *name = Some(text);
-        changed = true;
     }
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     let mut headings = vec![
         (Section::Auth, "Auth", dot(auth.is_some())),
         (
@@ -264,8 +407,7 @@ pub(crate) fn container(
         );
         headings.insert(0, (Section::Variables, "Variables", count));
     }
-    fields::sections(ui, &mut tab.section, &headings, theme::GOOD);
-    ui.add_space(8.0);
+    headline(ui, &mut tab.section, &headings);
     changed |= match tab.section {
         Section::PreRequest => script(ui, id, events, "prerequest"),
         Section::Tests => script(ui, id, events, "test"),
@@ -289,11 +431,13 @@ pub(crate) fn container(
         }
         _ => scrolled(ui, |ui| {
             let context = AuthContext {
-                inherited: inherited.as_deref(),
+                inherited: (!path.is_empty()).then_some(page.inherited.as_str()),
                 variables,
-                session: shared,
+                session: page.session,
             };
-            fields::auth(ui, id.with("auth"), auth, &context, commands)
+            padded(ui, |ui| {
+                fields::auth(ui, id.with("auth"), auth, &context, commands)
+            })
         }),
     };
     changed
@@ -301,6 +445,7 @@ pub(crate) fn container(
 
 fn scrolled(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> bool) -> bool {
     ScrollArea::vertical()
+        .id_salt("section")
         .auto_shrink(false)
         .show(ui, content)
         .inner
@@ -378,13 +523,14 @@ fn params(ui: &mut Ui, id: Id, item: &mut RequestItem, variables: &Variables) ->
     // Edits a copy, so that merely looking at a request does not rewrite it.
     let mut url = url_of(&item.request);
     let parts = url.parts_mut();
-    ui.weak("Query parameters");
-    ui.add_space(4.0);
     let table = Table::new(id.with("query"), variables);
     let mut changed = table.show(ui, &mut parts.query, 0.0, |_, _, _| false);
     if !parts.variable.is_empty() {
-        ui.add_space(10.0);
-        ui.weak("Path variables");
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(RichText::new("Path variables").font(theme::bold(12.0)));
+        });
         ui.add_space(4.0);
         let table = Table::new(id.with("path"), variables).fixed();
         changed |= table.show(ui, &mut parts.variable, 0.0, |_, _, _| false);
@@ -442,15 +588,15 @@ fn body(
         .filter(|body| !body.disabled)
         .and_then(|body| body.mode.clone())
         .unwrap_or_default();
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        for (value, name) in MODES {
-            if ui.radio(mode == value, name).clicked() && mode != value {
-                let body = body.get_or_insert_with(Body::default);
-                body.mode = (!value.is_empty()).then(|| value.into());
-                body.disabled = false;
-                changed = true;
-            }
+        ui.add_space(6.0);
+        let mut picked = mode.as_str();
+        if widgets::segmented(ui, &mut picked, &MODES) {
+            let body = body.get_or_insert_with(Body::default);
+            body.mode = (!picked.is_empty()).then(|| picked.into());
+            body.disabled = false;
+            changed = true;
         }
         let Some(body) = body.as_mut().filter(|_| mode == "raw") else {
             return;
@@ -485,13 +631,16 @@ fn body(
     });
     ui.add_space(8.0);
     if !mode.is_empty() && matches!(method, "GET" | "HEAD") {
-        ui.weak(format!(
-            "{method} requests are sent without their body, as in Postman."
-        ));
-        ui.add_space(6.0);
+        super::sidebar::note(
+            ui,
+            &format!("{method} requests are sent without their body, as in Postman."),
+        );
+        ui.add_space(4.0);
     }
+    let none = "This request has no body";
+    let how = "Pick a kind above to add one.";
     let Some(body) = body.as_mut() else {
-        ui.weak("This request has no body.");
+        widgets::empty(ui, none, how, |_| {});
         return changed;
     };
     changed |= match mode.as_str() {
@@ -514,7 +663,7 @@ fn body(
         }),
         "formdata" => scrolled(ui, |ui| {
             let table = Table::new(id.with("formdata"), variables);
-            table.show(ui, &mut body.formdata, 140.0, |ui, index, field| {
+            table.show(ui, &mut body.formdata, 164.0, |ui, index, field| {
                 form_field(ui, index, field, subject, commands)
             })
         }),
@@ -524,13 +673,15 @@ fn body(
                 Some(FileBody::Detailed { src, .. }) => src.as_deref(),
                 None => None,
             };
-            ui.horizontal(|ui| {
-                if ui.button("Choose file…").clicked() {
-                    let subject = subject.clone();
-                    let field = None;
-                    commands.push(Command::ChooseBodyFile { subject, field });
-                }
-                ui.monospace(chosen.unwrap_or("No file chosen"));
+            padded(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Choose file…").clicked() {
+                        let subject = subject.clone();
+                        let field = None;
+                        commands.push(Command::ChooseBodyFile { subject, field });
+                    }
+                    ui.monospace(chosen.unwrap_or("No file chosen"));
+                })
             });
             false
         }
@@ -543,12 +694,12 @@ fn body(
             changed
         }
         "" => {
-            ui.weak("This request has no body.");
+            widgets::empty(ui, none, how, |_| {});
             false
         }
         other => {
             ui.colored_label(
-                theme::ERROR,
+                colors().bad,
                 format!("Unknown body type \u{201c}{other}\u{201d}."),
             );
             false

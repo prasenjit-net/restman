@@ -2,28 +2,28 @@ use crate::{
     files::{OpenFile, Stored},
     history::History,
     model::{
-        ItemPath, insert_item, item_at, item_at_mut, move_item, path_after_insert, path_after_move,
-        path_after_remove, remove_item,
+        ItemPath, inherited_auth, insert_item, item_at, item_at_mut, move_item, path_after_insert,
+        path_after_move, path_after_remove, remove_item,
     },
     run::{News, Runner, State, working_dir},
     sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Pending, Poll},
-    settings::{Settings, SettingsFile},
+    settings::{Appearance, Settings, SettingsFile, ThemeChoice},
     ui,
-    workspace::{Storage, Workspace, absolute},
+    workspace::{Layout, Storage, Workspace, absolute},
 };
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use restman_collection::{
     Auth, Body, Collection, Environment, EnvironmentValue, FileBody, FileSource, Folder, Item,
-    Request, RequestItem, RequestSpec, Variable,
+    Request, RequestItem, RequestSpec, Url, Variable,
 };
 use restman_convert::{Target, import_curl, snippet};
 use restman_engine::{
-    CookieJar, Outline, RunOptions, Scope, Step, Tokens, Variables, outline, request_token,
-    step_for,
+    CookieJar, RunOptions, Scope, Step, Tokens, Variables, outline, request_token, step_for,
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 /// Variables set by scripts. They apply until the app closes and only reach a
@@ -34,6 +34,8 @@ pub(crate) struct OpenCollection {
     pub(crate) file: OpenFile<Collection>,
     pub(crate) session: SessionValues,
     pub(crate) open_folders: HashSet<ItemPath>,
+    /// The tree shows only the collection itself.
+    pub(crate) collapsed: bool,
 }
 
 pub(crate) struct OpenEnvironment {
@@ -66,7 +68,8 @@ pub(crate) struct Draft {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SidebarView {
     #[default]
-    Collection,
+    Collections,
+    Environments,
     History,
 }
 
@@ -103,11 +106,59 @@ pub(crate) enum ReplySection {
     Details,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BodyMode {
+    #[default]
+    Pretty,
+    Raw,
+    Table,
+}
+
 /// How a reply is shown.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct ReplyView {
     pub(crate) section: ReplySection,
-    pub(crate) raw: bool,
+    pub(crate) mode: BodyMode,
+    /// The lines of the body whose object or list is folded away.
+    pub(crate) folded: BTreeSet<usize>,
+    /// The line under the pointer.
+    pub(crate) hovered: Option<usize>,
+}
+
+impl ReplyView {
+    /// Forget what only applied to the last reply.
+    pub(crate) fn reset(&mut self) {
+        self.folded.clear();
+        self.hovered = None;
+    }
+}
+
+/// The active request with its variables filled in.
+pub(crate) struct Preview {
+    item: RequestItem,
+    auth: Option<Auth>,
+    variables: Variables,
+    target: Target,
+    pub(crate) url: String,
+    /// The request in the target language, or why there is none.
+    pub(crate) code: Result<String, String>,
+}
+
+/// The command palette.
+#[derive(Default)]
+pub(crate) struct Finder {
+    pub(crate) text: String,
+    pub(crate) selected: usize,
+}
+
+/// A message that goes away by itself.
+pub(crate) struct Toast {
+    pub(crate) text: String,
+    pub(crate) shown: Instant,
+}
+
+impl Toast {
+    pub(crate) const DURATION: Duration = Duration::from_millis(2200);
 }
 
 pub(crate) struct Tab {
@@ -115,6 +166,8 @@ pub(crate) struct Tab {
     pub(crate) subject: Subject,
     /// Replaced by the next request opened, unless used first.
     pub(crate) preview: bool,
+    /// Changed since its file was last saved.
+    pub(crate) edited: bool,
     pub(crate) section: Section,
     pub(crate) reply_view: ReplyView,
     pub(crate) reply: Option<Exchange>,
@@ -148,15 +201,7 @@ pub(crate) enum TokenNews {
 pub(crate) enum Dialog {
     Settings(Box<Settings>),
     Import(String),
-    Code {
-        request: Outline,
-        target: Target,
-        text: String,
-    },
-    Rename {
-        path: ItemPath,
-        name: String,
-    },
+    Rename { path: ItemPath, name: String },
     Delete(ItemPath),
     Unsaved(Next),
     ChangedOnDisk(FileId),
@@ -177,9 +222,19 @@ pub(crate) struct RestmanApp {
     pub(crate) settings: Settings,
     pub(crate) drafts: Vec<Draft>,
     pub(crate) sidebar: SidebarView,
+    /// What the tree is searched for.
+    pub(crate) filter: String,
+    /// The environment whose variables the sidebar lists.
+    pub(crate) unfolded: Option<u64>,
+    pub(crate) layout: Layout,
+    /// The window is too narrow for the sidebar next to the code.
+    pub(crate) squeezed: bool,
+    pub(crate) finder: Option<Finder>,
+    pub(crate) toasts: Vec<Toast>,
+    pub(crate) target: Target,
+    pub(crate) preview: Option<Preview>,
     pub(crate) history: History,
     pub(crate) console: Vec<ConsoleEntry>,
-    pub(crate) show_console: bool,
     pub(crate) runner: Runner,
     pub(crate) runner_view: ReplyView,
     /// None keeps nothing between sessions.
@@ -197,12 +252,19 @@ pub(crate) enum Command {
     NewEnvironment,
     UseEnvironment(Option<u64>),
     ToggleFolder(ItemPath),
+    /// Fold the whole tree away, or back.
+    FoldCollection,
     /// Open a tab, or go to it; a preview gives way to the next one.
     Show {
         subject: Subject,
         preview: bool,
     },
     Activate(usize),
+    /// Put a tab in front of another one.
+    MoveTab {
+        from: usize,
+        to: usize,
+    },
     CloseTab(usize),
     Add {
         parent: ItemPath,
@@ -241,11 +303,23 @@ pub(crate) enum Command {
         preview: bool,
     },
     ClearHistory,
+    ToggleSidebar,
     ToggleConsole,
+    ToggleCode,
+    /// Request and response side by side, or one above the other.
+    ToggleAcross,
+    /// Sizes of panes have changed.
+    KeepLayout,
+    SetAppearance(Appearance),
+    SwitchTheme,
+    OpenFinder,
+    CloseFinder,
+    CopyCode,
+    /// Copy a text, and say what it was.
+    Copy(String, String),
     ClearConsole,
     AskImport,
     Import(String),
-    ShowCode,
     AskSettings,
     SaveSettings(Box<Settings>),
     ChooseSettingsFile(SettingsFile),
@@ -291,9 +365,16 @@ impl Default for RestmanApp {
             settings: Settings::default(),
             drafts: Vec::new(),
             sidebar: SidebarView::default(),
+            filter: String::new(),
+            unfolded: None,
+            layout: Layout::default(),
+            squeezed: false,
+            finder: None,
+            toasts: Vec::new(),
+            target: Target::Curl,
+            preview: None,
             history: History::default(),
             console: Vec::new(),
-            show_console: false,
             runner: Runner::default(),
             runner_view: ReplyView::default(),
             storage: None,
@@ -345,6 +426,7 @@ impl RestmanApp {
             app.open_environment(path.clone());
             errors.extend(app.error.take());
         }
+        app.layout = workspace.layout;
         app.environment = workspace.environment.as_ref().and_then(|path| {
             let mut open = app.environments.iter();
             let known = open.find(|open| open.file.path.as_ref() == Some(path));
@@ -374,6 +456,7 @@ impl RestmanApp {
             environments: environments.filter_map(path).collect(),
             environment: self.environment.and_then(|id| path(self.environment(id)?)),
             globals: path(&self.environments[0]),
+            layout: self.layout,
         };
         if workspace != self.remembered {
             if let Err(error) = storage.save_workspace(&workspace) {
@@ -404,6 +487,7 @@ impl RestmanApp {
             file,
             session: SessionValues::new(),
             open_folders: HashSet::new(),
+            collapsed: false,
         });
         self.keep_tabs(|subject| !matches!(subject, Subject::Item(_) | Subject::Runner));
         self.runner = Runner::default();
@@ -537,6 +621,7 @@ impl RestmanApp {
             file: OpenFile::new(Collection::new("New collection")),
             session: SessionValues::new(),
             open_folders: HashSet::new(),
+            collapsed: false,
         });
         let items = &mut open.content_mut().item;
         items.push(Item::Request(Box::new(item)));
@@ -559,16 +644,20 @@ impl RestmanApp {
             (Subject::Item(path), Some(open)) if !path.is_empty() => {
                 match item_at(&open.content().item, path) {
                     Some(Item::Folder(_)) => Section::Auth,
-                    _ => Section::Params,
+                    Some(Item::Request(item)) => first_section(item),
+                    None => Section::Params,
                 }
             }
-            (Subject::Draft(_), _) => Section::Params,
+            (Subject::Draft(_), _) => self
+                .request(&subject)
+                .map_or(Section::Params, first_section),
             _ => Section::Variables,
         };
         let tab = Tab {
             id: self.new_id(),
             subject,
             preview,
+            edited: false,
             section,
             reply_view: ReplyView::default(),
             reply: None,
@@ -737,6 +826,23 @@ impl RestmanApp {
         match result {
             Saved::Yes => {
                 self.error = None;
+                for tab in &mut self.tabs {
+                    tab.edited &= match tab.subject {
+                        Subject::Environment(other) => id != FileId::Environment(other),
+                        _ => id != FileId::Collection,
+                    };
+                }
+                let name = match id {
+                    FileId::Environment(id) => self.environment(id).map(environment_name),
+                    _ => self
+                        .collection
+                        .as_ref()
+                        .map(|open| open.content().name().to_owned()),
+                };
+                self.toast(format!(
+                    "Saved \u{201c}{}\u{201d}",
+                    name.unwrap_or_default()
+                ));
                 true
             }
             Saved::Cancelled => false,
@@ -776,6 +882,13 @@ impl RestmanApp {
                 }
             }
         }
+    }
+
+    fn toast(&mut self, text: String) {
+        self.toasts.push(Toast {
+            text,
+            shown: Instant::now(),
+        });
     }
 
     /// The file the active tab belongs to.
@@ -866,6 +979,7 @@ impl RestmanApp {
             self.log(&name, &exchange);
             self.history.add(pending.item, &exchange);
             self.tabs[index].reply = Some(exchange);
+            self.tabs[index].reply_view.reset();
             sent = true;
         }
         if sent {
@@ -962,35 +1076,65 @@ impl RestmanApp {
         [folder, vec![count]].concat()
     }
 
-    fn show_code(&mut self) {
-        let Some((collection, path)) = self.in_context() else {
-            return;
-        };
-        let Some(Item::Request(item)) = item_at(&collection.item, &path) else {
-            return;
-        };
-        let Some(step) = step_for(&collection, item) else {
-            return;
-        };
+    /// Fill in the active request's variables, unless nothing has changed. What
+    /// differs each time, such as `{{$guid}}`, would flicker otherwise.
+    fn update_preview(&mut self) {
         let variables = self.variables();
-        let auth = step
-            .auth
-            .and_then(|auth| self.tokens.fill(auth, &variables));
+        let subject = self.tab().map(|tab| tab.subject.clone());
+        let item = subject.as_ref().and_then(|subject| self.request(subject));
+        let (Some(subject), Some(item)) = (subject, item) else {
+            self.preview = None;
+            return;
+        };
+        let own = match &item.request {
+            RequestSpec::Full(request) => request.auth.as_ref(),
+            RequestSpec::Url(_) => None,
+        };
+        let path: &[usize] = match &subject {
+            Subject::Item(path) => path,
+            _ => &[],
+        };
+        let auth = own.or_else(|| {
+            let open = self.collection.as_ref()?;
+            Some(inherited_auth(open.content(), path)?.1)
+        });
+        let filled = auth.and_then(|auth| self.tokens.fill(auth, &variables));
+        let auth = filled.or_else(|| auth.cloned());
+        if self.preview.as_ref().is_some_and(|preview| {
+            preview.target == self.target
+                && preview.item == *item
+                && preview.auth == auth
+                && preview.variables == variables
+        }) {
+            return;
+        }
+        self.preview = Some(Preview {
+            url: variables.resolve(&crate::model::address(item)),
+            code: self.code(auth.as_ref(), &variables),
+            item: item.clone(),
+            auth,
+            variables,
+            target: self.target,
+        });
+    }
+
+    /// The active request in the language chosen.
+    fn code(&self, auth: Option<&Auth>, variables: &Variables) -> Result<String, String> {
+        let context = self.in_context();
+        let step = context.as_ref().and_then(|(collection, path)| {
+            match item_at(&collection.item, path)? {
+                Item::Request(item) => step_for(collection, item),
+                Item::Folder(_) => None,
+            }
+        });
+        let step = step.ok_or("There is no request to show.")?;
         let step = Step {
-            auth: auth.as_ref().or(step.auth),
+            auth: auth.or(step.auth),
             ..step
         };
-        match outline(&step, &variables) {
-            Ok(request) => {
-                let target = Target::Curl;
-                let text = snippet(&request, target);
-                self.dialog = Some(Dialog::Code {
-                    request,
-                    target,
-                    text,
-                });
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        match outline(&step, variables) {
+            Ok(request) => Ok(snippet(&request, self.target)),
+            Err(error) => Err(error.to_string()),
         }
     }
 
@@ -1063,8 +1207,22 @@ impl RestmanApp {
                     open.open_folders.insert(path);
                 }
             }
+            Command::FoldCollection => {
+                if let Some(open) = &mut self.collection {
+                    open.collapsed = !open.collapsed;
+                }
+            }
             Command::Show { subject, preview } => self.show_subject(subject, preview),
             Command::Activate(index) => self.active = index,
+            Command::MoveTab { from, to } => {
+                if from < self.tabs.len() && to < self.tabs.len() {
+                    let active = self.tabs[self.active].id;
+                    let tab = self.tabs.remove(from);
+                    self.tabs.insert(to, tab);
+                    let place = self.tabs.iter().position(|tab| tab.id == active);
+                    self.active = place.unwrap_or(0);
+                }
+            }
             Command::CloseTab(index) => {
                 if let Some(tab) = self.tabs.get(index) {
                     self.go_on(Next::CloseTab(tab.id), ctx);
@@ -1189,7 +1347,10 @@ impl RestmanApp {
                 }
             }
             Command::SaveReply => self.save_reply(),
-            Command::ShowSidebar(view) => self.sidebar = view,
+            Command::ShowSidebar(view) => {
+                self.sidebar = view;
+                self.show_sidebar(true);
+            }
             Command::OpenHistory { index, preview } => {
                 if let Some(entry) = self.history.entries.get(index) {
                     self.open_draft(entry.item.clone(), false, preview);
@@ -1199,22 +1360,46 @@ impl RestmanApp {
                 self.history.entries.clear();
                 self.remember_history();
             }
-            Command::ToggleConsole => self.show_console = !self.show_console,
+            Command::ToggleSidebar => {
+                let shown = self.layout.sidebar && !self.squeezed;
+                self.show_sidebar(!shown);
+            }
+            Command::ToggleConsole => self.layout.console = !self.layout.console,
+            Command::ToggleCode => self.layout.code = !self.layout.code,
+            Command::ToggleAcross => self.layout.across = !self.layout.across,
+            Command::KeepLayout => {}
+            Command::SetAppearance(appearance) => self.set_appearance(appearance),
+            Command::SwitchTheme => self.set_appearance(Appearance {
+                theme: if ui::theme::is_light() {
+                    ThemeChoice::Dark
+                } else {
+                    ThemeChoice::Light
+                },
+                ..self.settings.appearance
+            }),
+            Command::OpenFinder => self.finder = Some(Finder::default()),
+            Command::CloseFinder => self.finder = None,
+            Command::CopyCode => {
+                self.update_preview();
+                if let Some(Ok(code)) = self.preview.as_ref().map(|preview| &preview.code) {
+                    ctx.copy_text(code.clone());
+                    self.toast(format!("{} copied", self.target.name()));
+                }
+            }
+            Command::Copy(text, message) => {
+                ctx.copy_text(text);
+                self.toast(message);
+            }
             Command::ClearConsole => self.console.clear(),
             Command::AskImport => self.dialog = Some(Dialog::Import(String::new())),
             Command::Import(text) => self.import(&text),
-            Command::ShowCode => self.show_code(),
             Command::AskSettings => {
                 self.dialog = Some(Dialog::Settings(Box::new(self.settings.clone())));
             }
             Command::SaveSettings(settings) => {
                 self.settings = *settings;
                 self.dialog = None;
-                if let Some(storage) = &self.storage
-                    && let Err(error) = storage.save_settings(&self.settings)
-                {
-                    self.error = Some(error);
-                }
+                self.remember_settings();
             }
             Command::ChooseSettingsFile(file) => {
                 if let Some(path) = rfd::FileDialog::new().pick_file()
@@ -1253,6 +1438,30 @@ impl RestmanApp {
                 .any(|tab| tab.subject == Subject::Draft(draft.id))
         });
         self.remember_workspace();
+    }
+
+    fn show_sidebar(&mut self, show: bool) {
+        self.layout.sidebar = show;
+        if show && self.squeezed {
+            self.layout.code = false;
+        }
+    }
+
+    /// Applies at once, also while the settings dialog is open.
+    fn set_appearance(&mut self, appearance: Appearance) {
+        self.settings.appearance = appearance;
+        if let Some(Dialog::Settings(settings)) = &mut self.dialog {
+            settings.appearance = appearance;
+        }
+        self.remember_settings();
+    }
+
+    fn remember_settings(&mut self) {
+        if let Some(storage) = &self.storage
+            && let Err(error) = storage.save_settings(&self.settings)
+        {
+            self.error = Some(error);
+        }
     }
 
     fn item_name(&self, path: &[usize]) -> Option<String> {
@@ -1346,9 +1555,12 @@ impl RestmanApp {
             }
         }
         let mut commands = Vec::new();
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && self.finder.is_none() {
             commands.extend(self.shortcut(ui));
         }
+        self.toasts
+            .retain(|toast| toast.shown.elapsed() < Toast::DURATION);
+        self.update_preview();
         ui::workbench(self, ui, &mut commands);
         if !commands.is_empty() {
             for command in commands {
@@ -1368,6 +1580,13 @@ impl RestmanApp {
             (command, Key::N),
             (command, Key::W),
             (command, Key::Enter),
+            (command, Key::K),
+            (command, Key::P),
+            (command, Key::B),
+            (command, Key::J),
+            (command, Key::I),
+            (command, Key::Backslash),
+            (command, Key::Comma),
             #[cfg(target_os = "macos")]
             (command, Key::Q),
         ] {
@@ -1385,6 +1604,12 @@ impl RestmanApp {
                 }),
                 Key::W => Some(Command::CloseTab(self.active)),
                 Key::Enter => Some(Command::Send),
+                Key::K | Key::P => Some(Command::OpenFinder),
+                Key::B => Some(Command::ToggleSidebar),
+                Key::J => Some(Command::ToggleConsole),
+                Key::I => Some(Command::ToggleCode),
+                Key::Backslash => Some(Command::ToggleAcross),
+                Key::Comma => Some(Command::AskSettings),
                 _ => Some(Command::Quit),
             };
         }
@@ -1401,6 +1626,26 @@ impl eframe::App for RestmanApp {
 pub(crate) fn environment_name(open: &OpenEnvironment) -> String {
     let name = open.file.document.content.name.clone();
     name.unwrap_or_else(|| "Untitled environment".into())
+}
+
+/// Where a request has most to show.
+fn first_section(item: &RequestItem) -> Section {
+    let RequestSpec::Full(request) = &item.request else {
+        return Section::Params;
+    };
+    let has_body = request
+        .body
+        .as_ref()
+        .is_some_and(|body| body.mode.is_some() && !body.disabled);
+    let has_params = match &request.url {
+        Some(Url::Parts(url)) => !url.query.is_empty() || !url.variable.is_empty(),
+        _ => false,
+    };
+    if has_body && !has_params {
+        Section::Body
+    } else {
+        Section::Params
+    }
 }
 
 fn new_request() -> RequestItem {

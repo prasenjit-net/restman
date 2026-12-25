@@ -1,10 +1,12 @@
 //! Questions that must be answered before going on.
-use super::{settings, theme};
-use crate::app::{Command, Dialog, RestmanApp};
-use eframe::egui::{
-    Align, Context, Frame, Id, Key, Layout, Modal, Response, ScrollArea, TextBuffer, TextEdit, Ui,
+use super::{
+    settings,
+    theme::{self, colors},
+    widgets,
 };
-use restman_convert::{Target, import_curl, snippet};
+use crate::app::{Command, Dialog, RestmanApp};
+use eframe::egui::{Align, Context, Id, Key, Layout, Modal, Response, ScrollArea, TextEdit, Ui};
+use restman_convert::import_curl;
 
 pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Command>) {
     let dirty = match &app.dialog {
@@ -15,12 +17,9 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
         return;
     };
     let modal = Modal::new(Id::unique("dialog"))
-        .frame(Frame::popup(&ctx.global_style()).inner_margin(16))
+        .frame(theme::floating(22))
         .show(ctx, |ui| {
-            let wide = matches!(
-                dialog,
-                Dialog::Import(_) | Dialog::Code { .. } | Dialog::Settings(_)
-            );
+            let wide = matches!(dialog, Dialog::Import(_) | Dialog::Settings(_));
             ui.set_width(if wide { 640.0 } else { 380.0 });
             ui.spacing_mut().item_spacing.y = 10.0;
             let cancelled = match dialog {
@@ -29,7 +28,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                     let field = ui.add(
                         TextEdit::singleline(name)
                             .id(Id::unique("rename"))
-                            .margin(eframe::egui::vec2(6.0, 5.0))
+                            .margin(eframe::egui::vec2(10.0, 6.0))
                             .desired_width(f32::INFINITY),
                     );
                     let field = theme::named(field, "New name");
@@ -40,7 +39,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                     }
                     buttons(ui, |ui| {
                         let valid = !name.trim().is_empty();
-                        let button = ui.add_enabled(valid, eframe::egui::Button::new("Rename"));
+                        let button = widgets::primary(ui, valid, "Rename");
                         if (button.clicked() || entered) && valid {
                             commands.push(Command::Rename(path.clone(), name.trim().to_owned()));
                         }
@@ -50,52 +49,24 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                     ui.heading("Settings");
                     settings::show(ui, settings, commands);
                     buttons(ui, |ui| {
-                        if ui.button("Save").clicked() {
+                        if widgets::primary(ui, true, "Save").clicked() {
                             commands.push(Command::SaveSettings(settings.clone()));
                         }
                     })
                 }
                 Dialog::Import(text) => {
                     ui.heading("Import a cURL command");
-                    let field = code(ui, text, true);
+                    let field = code(ui, text);
                     if !field.has_focus() && text.is_empty() {
                         field.request_focus();
                     }
                     let problem = import_curl(text).err();
                     if let Some(problem) = problem.as_ref().filter(|_| !text.trim().is_empty()) {
-                        ui.colored_label(theme::ERROR, problem.to_string());
+                        ui.colored_label(colors().bad, problem.to_string());
                     }
                     buttons(ui, |ui| {
-                        let button = eframe::egui::Button::new("Import");
-                        if ui.add_enabled(problem.is_none(), button).clicked() {
+                        if widgets::primary(ui, problem.is_none(), "Import").clicked() {
                             commands.push(Command::Import(text.clone()));
-                        }
-                    })
-                }
-                Dialog::Code {
-                    request,
-                    target,
-                    text,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.heading("Code");
-                        ui.add_space(10.0);
-                        for option in Target::ALL {
-                            if ui
-                                .selectable_label(*target == option, option.name())
-                                .clicked()
-                            {
-                                *target = option;
-                                *text = snippet(request, option);
-                            }
-                        }
-                    });
-                    code(ui, text, false);
-                    ui.weak("Variables are filled in, including any passwords and tokens.");
-                    buttons(ui, |ui| {
-                        if ui.button("Copy").clicked() {
-                            ui.copy_text(text.clone());
-                            commands.push(Command::CloseDialog);
                         }
                     })
                 }
@@ -112,7 +83,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         ui.label("Everything in the folder is deleted too.");
                     }
                     buttons(ui, |ui| {
-                        if ui.button("Delete").clicked() {
+                        if widgets::primary(ui, true, "Delete").clicked() {
                             commands.push(Command::Delete(path.clone()));
                         }
                     })
@@ -123,7 +94,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         ui.label(name);
                     }
                     buttons(ui, |ui| {
-                        if ui.button("Save").clicked() {
+                        if widgets::primary(ui, true, "Save").clicked() {
                             commands.push(Command::SaveAll(next.clone()));
                         }
                         if ui.button("Don’t save").clicked() {
@@ -138,7 +109,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                      those changes; reloading drops yours.",
                     );
                     buttons(ui, |ui| {
-                        if ui.button("Save anyway").clicked() {
+                        if widgets::primary(ui, true, "Save anyway").clicked() {
                             commands.push(Command::Overwrite(*id));
                         }
                         if ui.button("Reload").clicked() {
@@ -156,23 +127,16 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
     }
 }
 
-fn code(ui: &mut Ui, text: &mut String, editable: bool) -> Response {
-    let edit = |ui: &mut Ui, buffer: &mut dyn TextBuffer| {
-        let edit = TextEdit::multiline(buffer)
-            .code_editor()
-            .desired_width(f32::INFINITY)
-            .desired_rows(12);
-        theme::named(ui.add(edit), "Code")
-    };
+fn code(ui: &mut Ui, text: &mut String) -> Response {
     ScrollArea::vertical()
         .max_height(360.0)
         .show(ui, |ui| {
-            if editable {
-                edit(ui, text)
-            } else {
-                // Can be selected but not changed.
-                edit(ui, &mut text.as_str())
-            }
+            let edit = TextEdit::multiline(text)
+                .code_editor()
+                .margin(eframe::egui::vec2(10.0, 8.0))
+                .desired_width(f32::INFINITY)
+                .desired_rows(12);
+            theme::named(ui.add(edit), "Code")
         })
         .inner
 }

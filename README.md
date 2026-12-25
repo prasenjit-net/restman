@@ -33,10 +33,17 @@ as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
 - File > Run collection, or Run folder in a folder's menu, sends many requests in
   order, optionally once per row of a data file. Results can be exported as JSON
   or JUnit.
-- Paste a cURL command into an empty address, or use File > Import cURL. Code
-  turns a request into cURL, JavaScript or Python.
+- Paste a cURL command into an empty address, or use File > Import cURL. The Code
+  pane shows the request as cURL, JavaScript or Python while you edit it, with
+  variables filled in, including passwords and tokens.
 - Requests outside a collection stay in their tab until you save them, which adds
   them to the collection.
+- Click the environment at the bottom left to switch. It turns red when its name
+  looks like production.
+- JSON responses can be folded and shown as a table. Hover a line for its path;
+  click its text to copy it.
+- Panes can be hidden and resized, and request and response put side by side. The
+  theme, row height and pointer light are under File > Settings.
 - The files you had open are reopened at the next start.
 - History keeps the last 200 requests you sent, as they were, including any
   credentials typed into them. It is stored unencrypted in a file only your user
@@ -52,10 +59,14 @@ as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
 
 | Shortcut (Ctrl on Windows and Linux) | |
 | --- | --- |
+| Cmd+K, Cmd+P | Search requests and commands |
 | Cmd+Enter | Send |
 | Cmd+S, Cmd+Shift+S | Save, save as |
 | Cmd+N, Cmd+O | New request, open collection |
 | Cmd+W | Close tab |
+| Cmd+B, Cmd+J, Cmd+I | Show or hide the sidebar, console, code |
+| Cmd+\\ | Request and response side by side or stacked |
+| Cmd+, | Settings |
 
 ## Layout
 
@@ -95,5 +106,6 @@ To check that your own exports survive a read and write unchanged:
 cargo run -p restman-collection --example round_trip -- *.json
 ```
 
-Scripts run in Postman's sandbox, licensed under Apache 2.0; `restman licenses`
-prints the license.
+Scripts run in Postman's sandbox, licensed under Apache 2.0. The fonts are
+Schibsted Grotesk and Commit Mono, under the SIL Open Font License. `restman
+licenses` prints the licenses.

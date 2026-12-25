@@ -1,0 +1,5 @@
+# The same bytes on every platform: tests compare files exactly.
+* text=auto eol=lf
+*.otf binary
+*.ttf binary
+*.png binary

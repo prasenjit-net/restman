@@ -1,5 +1,5 @@
 //! View state rules, with no egui and no I/O.
-use restman_collection::{Auth, Collection, Item};
+use restman_collection::{Auth, Collection, Item, RequestItem, RequestSpec, Url};
 use std::collections::HashSet;
 
 /// Position of an item: its index at each level of folders.
@@ -54,6 +54,72 @@ pub(crate) fn tree_rows<'a>(items: &'a [Item], open: &HashSet<ItemPath>) -> Vec<
     let mut rows = Vec::new();
     visit(items, &[], open, &mut rows);
     rows
+}
+
+/// The requests that match a search, with the folders they are in.
+pub(crate) fn matching_rows<'a>(items: &'a [Item], search: &str) -> Vec<TreeRow<'a>> {
+    let search = search.to_lowercase();
+    let everything = every_folder(items);
+    let mut rows = tree_rows(items, &everything);
+    // Folders come before what is in them, so go from the end.
+    let mut kept: Vec<ItemPath> = Vec::new();
+    rows.reverse();
+    rows.retain(|row| {
+        let keep = match row.kind {
+            RowKind::Folder { .. } => kept.last().is_some_and(|path| path.starts_with(&row.path)),
+            RowKind::Request { method } => {
+                let address = match item_at(items, &row.path) {
+                    Some(Item::Request(item)) => address(item),
+                    _ => String::new(),
+                };
+                format!("{} {method} {address}", row.name)
+                    .to_lowercase()
+                    .contains(&search)
+            }
+        };
+        if keep {
+            kept.push(row.path.clone());
+        }
+        keep
+    });
+    rows.reverse();
+    rows
+}
+
+fn every_folder(items: &[Item]) -> HashSet<ItemPath> {
+    fn visit(items: &[Item], parent: &[usize], folders: &mut HashSet<ItemPath>) {
+        for (index, item) in items.iter().enumerate() {
+            if let Item::Folder(folder) = item {
+                let path = [parent, &[index]].concat();
+                visit(&folder.item, &path, folders);
+                folders.insert(path);
+            }
+        }
+    }
+    let mut folders = HashSet::new();
+    visit(items, &[], &mut folders);
+    folders
+}
+
+/// A request's address with variables still in place.
+pub(crate) fn address(item: &RequestItem) -> String {
+    match &item.request {
+        RequestSpec::Url(url) => url.clone(),
+        RequestSpec::Full(request) => request.url.as_ref().map(Url::edit_text).unwrap_or_default(),
+    }
+}
+
+/// The names of what an item is in, outermost first.
+pub(crate) fn ancestors(collection: &Collection, path: &[usize]) -> Vec<String> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let folders = (1..path.len()).filter_map(|depth| item_at(&collection.item, &path[..depth]));
+    let folders = folders.map(|folder| folder.name().to_owned());
+    [collection.name().to_owned()]
+        .into_iter()
+        .chain(folders)
+        .collect()
 }
 
 pub(crate) fn item_at<'a>(items: &'a [Item], path: &[usize]) -> Option<&'a Item> {
@@ -210,6 +276,19 @@ mod tests {
                 {"name": "Last", "request": {"method": "POST"}}]"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn searching_keeps_the_folders_of_matches() {
+        let items = items();
+        let names = |search: &str| {
+            let rows = matching_rows(&items, search);
+            rows.iter().map(|row| row.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names("INN"), ["Folder", "Inner"]);
+        assert_eq!(names("post"), ["Last"]);
+        assert!(names("nothing").is_empty());
+        assert_eq!(names(""), ["Folder", "Inner", "Last"]);
     }
 
     #[test]

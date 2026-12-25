@@ -7,7 +7,7 @@ use std::{
 };
 
 /// The files that were open.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Workspace {
     pub(crate) collection: Option<PathBuf>,
@@ -15,6 +15,38 @@ pub(crate) struct Workspace {
     /// The environment in use.
     pub(crate) environment: Option<PathBuf>,
     pub(crate) globals: Option<PathBuf>,
+    pub(crate) layout: Layout,
+}
+
+/// Which panes are shown, and how large they are.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Layout {
+    pub(crate) sidebar: bool,
+    pub(crate) console: bool,
+    pub(crate) code: bool,
+    /// Request and response side by side.
+    pub(crate) across: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) code_width: f32,
+    pub(crate) console_height: f32,
+    /// The request's share of the space it has with its response.
+    pub(crate) split: f32,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            sidebar: true,
+            console: false,
+            code: true,
+            across: false,
+            sidebar_width: 272.0,
+            code_width: 320.0,
+            console_height: 190.0,
+            split: 0.46,
+        }
+    }
 }
 
 pub(crate) struct Storage {

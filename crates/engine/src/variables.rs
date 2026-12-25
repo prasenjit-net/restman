@@ -9,7 +9,7 @@ pub type Scope = HashMap<String, Value>;
 const MAX_PASSES: usize = 19;
 
 /// The variable scopes, strongest first.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Variables {
     pub local: Scope,
     pub data: Scope,

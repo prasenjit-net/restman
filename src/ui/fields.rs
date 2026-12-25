@@ -1,20 +1,26 @@
 //! Editors shared by requests, folders, collections and environments. Each
 //! returns whether it changed anything.
-use super::{Session, syntax, theme};
+use super::{
+    Session, syntax,
+    theme::{self, colors},
+    widgets,
+};
 use crate::{
     app::{Command, SessionValues},
     format::Language,
     sender::Changes,
 };
 use eframe::egui::{
-    self, Checkbox, Color32, ComboBox, FontId, Id, Layout, RichText, ScrollArea, TextEdit, Ui, vec2,
+    self, Align2, Checkbox, ComboBox, FontId, Id, Layout, Rect, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use restman_collection::{
     Auth, Description, EnvironmentValue, FormParam, KeyValue, Variable, display_value,
 };
 use restman_engine::Variables;
 
-const FIELD_HEIGHT: f32 = 24.0;
+const FIELD_HEIGHT: f32 = 28.0;
+const LABEL_WIDTH: f32 = 110.0;
 
 /// A row of a table: a name, a value and a switch.
 pub(crate) trait Entry: Default {
@@ -162,28 +168,45 @@ impl<'a> Table<'a> {
     ) -> bool {
         let mut changed = false;
         let mut remove = None;
+        let has_description = T::default().description().is_some();
+        let columns = Columns::new(ui, self.fixed, has_description, extra_width);
+        columns.head(ui);
         let count = rows.len();
         let total = count + usize::from(!self.fixed);
         for index in 0..total {
-            ui.push_id((self.id, index), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if index < count {
-                        let row = &mut rows[index];
-                        changed |= self.row(ui, index, row, extra_width, false, &mut extra);
-                        if !self.fixed && theme::close_button(ui, "Remove row").clicked() {
-                            remove = Some(index);
-                        }
-                    } else {
-                        let mut row = T::default();
-                        if self.row(ui, index, &mut row, extra_width, true, &mut |_, _, _| false) {
-                            rows.push(row);
-                            changed = true;
-                        }
+            let size = vec2(ui.available_width(), theme::row_height() + 3.0);
+            let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+            let builder = UiBuilder::new().id_salt((self.id, index)).max_rect(place);
+            let mut child = ui.new_child(builder);
+            let ui = &mut child;
+            if index < count {
+                let row = &mut rows[index];
+                changed |= self.row(ui, place, &columns, index, row, false, &mut extra);
+                if !self.fixed {
+                    let button = Rect::from_center_size(
+                        pos2(place.right() - Columns::REMOVE / 2.0, place.center().y),
+                        vec2(24.0, 22.0),
+                    );
+                    // Shows up with the pointer, or when reached by keyboard.
+                    let focused =
+                        ui.memory(|memory| memory.has_focus(self.id.with((index, "remove"))));
+                    let shown = focused || ui.rect_contains_pointer(place);
+                    let mut child = child_at(ui, "remove", button);
+                    if !shown {
+                        child.set_opacity(0.0);
                     }
-                });
-            });
-            ui.add_space(3.0);
+                    if widgets::close_button(&mut child, "Remove row").clicked() {
+                        remove = Some(index);
+                    }
+                }
+            } else {
+                let mut row = T::default();
+                let nothing = &mut |_: &mut Ui, _: usize, _: &mut T| false;
+                if self.row(ui, place, &columns, index, &mut row, true, nothing) {
+                    rows.push(row);
+                    changed = true;
+                }
+            }
         }
         if let Some(index) = remove {
             rows.remove(index);
@@ -192,62 +215,59 @@ impl<'a> Table<'a> {
         changed
     }
 
+    #[expect(clippy::too_many_arguments, reason = "all of them describe one row")]
     fn row<T: Entry>(
         &self,
         ui: &mut Ui,
+        place: Rect,
+        columns: &Columns,
         index: usize,
         row: &mut T,
-        extra_width: f32,
         blank: bool,
         extra: &mut impl FnMut(&mut Ui, usize, &mut T) -> bool,
     ) -> bool {
         let mut changed = false;
         let mut enabled = row.enabled();
-        if blank {
-            ui.add_space(26.0);
-        } else if !self.fixed {
-            let toggle = ui.add_sized(
-                vec2(20.0, FIELD_HEIGHT),
-                Checkbox::without_text(&mut enabled),
-            );
-            if theme::named(toggle, "Use this row")
-                .on_hover_text("Use this row")
-                .changed()
-            {
+        let cell = |range: egui::Rangef| Rect::from_x_y_ranges(range, place.y_range());
+        if !blank && !self.fixed {
+            let center = pos2(place.left() + Columns::SWITCH / 2.0, place.center().y);
+            let place = Rect::from_center_size(center, vec2(18.0, 18.0));
+            if check(ui, place, &mut enabled) {
                 row.set_enabled(enabled);
                 changed = true;
             }
         }
-        let has_description = row.description().is_some();
-        let gaps = 4.0 * 4.0;
-        let remove_width = if self.fixed { 0.0 } else { 24.0 };
-        let space = (ui.available_width() - remove_width - extra_width - gaps).max(120.0);
-        let key_width = space * 0.3;
-        let description_width = if has_description { space * 0.25 } else { 0.0 };
-        let value_width = space - key_width - description_width;
         if !enabled {
-            ui.multiply_opacity(0.5);
+            ui.multiply_opacity(0.55);
         }
 
         let mut key = row.key().to_owned();
+        let key_cell = cell(columns.key);
         if self.fixed {
-            caption(ui, key_width, RichText::new(key).monospace());
-        } else if self.text(ui, (index, "key"), &mut key, key_width, "Name", false) {
+            let at = key_cell.left_center() + vec2(10.0, 0.0);
+            let width = key_cell.width() - 20.0;
+            let font = FontId::monospace(12.5);
+            let align = Align2::LEFT_CENTER;
+            widgets::line(ui, at, align, &key, font, colors().ink, width);
+        } else if self.text(ui, (index, "key"), &mut key, key_cell, "Key", false) {
             row.set_key(key);
             changed = true;
         }
+        let value_cell = cell(columns.value);
         match row.files() {
             Some(files) => {
-                let text = if files.is_empty() {
-                    RichText::new("No file chosen").color(theme::MUTED)
+                let (text, color) = if files.is_empty() {
+                    ("No file chosen", colors().faint)
                 } else {
-                    RichText::new(files.as_str())
+                    (files.as_str(), colors().ink)
                 };
-                ui.allocate_ui(vec2(value_width, FIELD_HEIGHT), |ui| {
-                    ui.set_width(value_width);
-                    ui.add(egui::Label::new(text).truncate())
-                        .on_hover_text(files);
-                });
+                let at = value_cell.left_center() + vec2(10.0, 0.0);
+                let width = value_cell.width() - 20.0;
+                let font = FontId::monospace(12.5);
+                widgets::line(ui, at, Align2::LEFT_CENTER, text, font, color, width);
+                let id = self.id.with((index, "files"));
+                ui.interact(value_cell, id, Sense::hover())
+                    .on_hover_text(&files);
             }
             None => {
                 let mut value = row.value();
@@ -256,7 +276,7 @@ impl<'a> Table<'a> {
                     ui,
                     (index, "value"),
                     &mut value,
-                    value_width,
+                    value_cell,
                     "Value",
                     secret,
                 ) {
@@ -265,27 +285,22 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        if let Some(description) = row.description() {
+        if let (Some(range), Some(description)) = (columns.description, row.description()) {
             let mut text = description
                 .as_ref()
                 .map(|description| description.text().to_owned())
                 .unwrap_or_default();
             let id = (index, "description");
-            if self.text(ui, id, &mut text, description_width, "Description", false) {
+            if self.text(ui, id, &mut text, cell(range), "Description", false) {
                 set_description(description, text);
                 changed = true;
             }
         }
-        if extra_width > 0.0 {
-            ui.allocate_ui_with_layout(
-                vec2(extra_width, FIELD_HEIGHT),
-                Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(extra_width);
-                    changed |= extra(ui, index, row);
-                },
-            );
+        if !blank && columns.extra.span() > 0.0 {
+            let place = cell(columns.extra).shrink2(vec2(8.0, 0.0));
+            changed |= extra(&mut child_at(ui, "extra", place), index, row);
         }
+        columns.borders(ui, place);
         changed
     }
 
@@ -294,25 +309,136 @@ impl<'a> Table<'a> {
         ui: &mut Ui,
         id: (usize, &str),
         text: &mut String,
-        width: f32,
+        place: Rect,
         hint: &'static str,
         secret: bool,
     ) -> bool {
-        let font = FontId::monospace(syntax::CODE_SIZE);
+        let font = match hint {
+            "Description" => theme::sans(13.0),
+            _ => FontId::monospace(12.5),
+        };
         let mut layouter = syntax::template_layouter(self.variables, font.clone());
+        let id = self.id.with(id);
         let mut edit = TextEdit::singleline(text)
-            .id(self.id.with(id))
-            .font(font)
-            .margin(vec2(6.0, 4.0))
-            .desired_width(width)
-            .hint_text(RichText::new(hint).color(theme::FAINT));
+            .id(id)
+            .font(font.clone())
+            .frame(egui::Frame::new().inner_margin(vec2(10.0, 0.0)))
+            .min_size(place.size())
+            .align(Align2::LEFT_CENTER)
+            .desired_width(place.width())
+            .hint_text(
+                RichText::new(hint)
+                    .font(font)
+                    .color(colors().faint.gamma_multiply(0.8)),
+            );
         edit = if secret {
             edit.password(true)
         } else {
             edit.layouter(&mut layouter)
         };
-        let response = ui.add_sized(vec2(width, FIELD_HEIGHT), edit);
-        theme::named(response, hint).changed()
+        let mut child = child_at(ui, hint, place);
+        let response = theme::named(child.add(edit), hint);
+        if response.has_focus() {
+            let ring = Stroke::new(1.5, colors().accent);
+            ui.painter()
+                .rect_stroke(place, 0.0, ring, StrokeKind::Inside);
+        }
+        response.changed()
+    }
+}
+
+/// A child for one control at a place of its own.
+fn child_at(ui: &mut Ui, name: &str, place: Rect) -> Ui {
+    let layout = Layout::left_to_right(egui::Align::Center);
+    let builder = UiBuilder::new()
+        .id_salt(name)
+        .max_rect(place)
+        .layout(layout);
+    ui.new_child(builder)
+}
+
+/// A checkbox filled with the accent color; returns whether it changed.
+fn check(ui: &mut Ui, place: Rect, on: &mut bool) -> bool {
+    let response = ui.interact(place, ui.scope_id().with("use"), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, "Use this row")
+    });
+    let changed = response.clicked();
+    if changed {
+        *on = !*on;
+    }
+    widgets::tick(ui, place.center(), *on, &response);
+    response.on_hover_text("Use this row");
+    changed
+}
+
+/// Where the columns of a [`Table`] are.
+struct Columns {
+    key: egui::Rangef,
+    value: egui::Rangef,
+    description: Option<egui::Rangef>,
+    extra: egui::Rangef,
+}
+
+impl Columns {
+    const SWITCH: f32 = 36.0;
+    const REMOVE: f32 = 36.0;
+
+    fn new(ui: &Ui, fixed: bool, description: bool, extra: f32) -> Self {
+        let space = ui.available_rect_before_wrap();
+        let (switch, remove) = if fixed {
+            (0.0, 0.0)
+        } else {
+            (Self::SWITCH, Self::REMOVE)
+        };
+        let left = space.left() + switch;
+        let right = (space.right() - remove - extra).max(left + 60.0);
+        let width = right - left;
+        // Without much room, what is sent matters more than notes about it.
+        let description = description && width > 330.0;
+        let (key, value) = if description {
+            (left + width * 0.32, left + width * 0.70)
+        } else {
+            (left + width * 0.42, right)
+        };
+        Self {
+            key: egui::Rangef::new(left, key),
+            value: egui::Rangef::new(key, value),
+            description: description.then_some(egui::Rangef::new(value, right)),
+            extra: egui::Rangef::new(right, right + extra),
+        }
+    }
+
+    fn head(&self, ui: &mut Ui) {
+        let size = vec2(ui.available_width(), 30.0);
+        let (place, _) = ui.allocate_exact_size(size, Sense::hover());
+        let title = |range: egui::Rangef, text: &str| {
+            let at = pos2(range.min + 10.0, place.center().y);
+            let font = theme::bold(12.0);
+            let align = Align2::LEFT_CENTER;
+            widgets::line(ui, at, align, text, font, colors().faint, range.span());
+        };
+        title(self.key, "Key");
+        title(self.value, "Value");
+        if let Some(range) = self.description {
+            title(range, "Description");
+        }
+        let line = Stroke::new(1.0, colors().line);
+        ui.painter()
+            .hline(place.x_range(), place.bottom() - 0.5, line);
+    }
+
+    fn borders(&self, ui: &Ui, place: Rect) {
+        let line = Stroke::new(1.0, colors().line);
+        ui.painter()
+            .hline(place.x_range(), place.bottom() - 0.5, line);
+        let mut edges = vec![self.key.min, self.value.min, self.extra.min, self.extra.max];
+        edges.extend(self.description.map(|range| range.min));
+        for x in edges {
+            if x > place.left() && x < place.right() {
+                ui.painter().vline(x, place.y_range(), line);
+            }
+        }
     }
 }
 
@@ -348,7 +474,7 @@ pub(crate) fn labelled(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        let label = caption(ui, 110.0, RichText::new(label).color(theme::MUTED)).id;
+        let label = caption(ui, LABEL_WIDTH, RichText::new(label).color(colors().dim)).id;
         let font = FontId::monospace(syntax::CODE_SIZE);
         let mut layouter = syntax::template_layouter(variables, font.clone());
         // A reference to a variable gives nothing away.
@@ -356,8 +482,9 @@ pub(crate) fn labelled(
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .font(font)
-            .margin(vec2(6.0, 4.0))
-            .desired_width(ui.available_width().min(520.0));
+            .margin(vec2(10.0, 5.0))
+            .align(Align2::LEFT_CENTER)
+            .desired_width(ui.available_width().min(460.0));
         edit = if hide {
             edit.password(true)
         } else {
@@ -365,56 +492,8 @@ pub(crate) fn labelled(
         };
         changed = ui.add(edit).labelled_by(label).changed();
     });
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     changed
-}
-
-/// Underlined headings to switch between sections. A heading's second part is
-/// a short remark, such as a count.
-pub(crate) fn sections<T: Copy + PartialEq>(
-    ui: &mut Ui,
-    current: &mut T,
-    sections: &[(T, &str, String)],
-    remark_color: Color32,
-) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 14.0;
-        for (section, name, remark) in sections {
-            let selected = current == section;
-            let color = if selected {
-                theme::BRIGHT
-            } else {
-                theme::MUTED
-            };
-            let mut job = egui::text::LayoutJob::default();
-            let format = |color| egui::TextFormat::simple(FontId::proportional(12.5), color);
-            job.append(name, 0.0, format(color));
-            if !remark.is_empty() {
-                job.append(remark, 5.0, format(remark_color));
-            }
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(galley.size().x, 26.0), egui::Sense::click());
-            response
-                .widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, *name));
-            let top = rect.center().y - galley.size().y / 2.0;
-            ui.painter()
-                .galley(egui::pos2(rect.left(), top), galley, color);
-            if selected || response.hovered() || response.has_focus() {
-                let color = if selected {
-                    theme::STATUS
-                } else {
-                    theme::FAINT
-                };
-                let line = egui::Stroke::new(2.0, color);
-                ui.painter()
-                    .hline(rect.x_range(), rect.bottom() - 1.0, line);
-            }
-            if response.clicked() {
-                *current = *section;
-            }
-        }
-    });
 }
 
 const SCHEMES: [(&str, &str); 7] = [
@@ -462,7 +541,7 @@ pub(crate) fn auth(
     };
     let current = auth.as_ref().map(|auth| auth.kind.clone());
     ui.horizontal(|ui| {
-        caption(ui, 110.0, RichText::new("Type").color(theme::MUTED));
+        caption(ui, LABEL_WIDTH, RichText::new("Type").color(colors().dim));
         let selected = current.as_deref().map_or(nothing, scheme_name).to_owned();
         let combo = ComboBox::from_id_salt(id.with("type"))
             .selected_text(selected)
@@ -528,7 +607,10 @@ pub(crate) fn auth(
             param(ui, "service", "Service", false);
             let query = auth.param("addAuthDataToQuery").map(display_value);
             let mut query = query.as_deref() == Some("true");
-            if ui.checkbox(&mut query, "Send in the query").changed() {
+            if ui
+                .add(Checkbox::new(&mut query, "Send in the query"))
+                .changed()
+            {
                 auth.set_param("addAuthDataToQuery", query);
                 changed = true;
             }
@@ -540,7 +622,7 @@ pub(crate) fn auth(
         }
         other => {
             ui.colored_label(
-                theme::ERROR,
+                colors().bad,
                 format!("{other} is not supported yet. The settings are kept in the file."),
             );
         }
@@ -552,17 +634,23 @@ pub(crate) fn auth(
 fn choice(ui: &mut Ui, auth: &mut Auth, label: &str, key: &str, options: &[(&str, &str)]) -> bool {
     let current = auth.param(key).map(display_value).unwrap_or_default();
     let known = options.iter().any(|(_, value)| *value == current);
+    let mut picked = match known {
+        true => current.as_str(),
+        false => options[0].1,
+    };
+    let values: Vec<_> = options
+        .iter()
+        .map(|(name, value)| (*value, *name))
+        .collect();
     let mut changed = false;
     ui.horizontal(|ui| {
-        caption(ui, 110.0, RichText::new(label).color(theme::MUTED));
-        for (index, (name, value)) in options.iter().enumerate() {
-            let selected = *value == current || (!known && index == 0);
-            if ui.radio(selected, *name).clicked() && !selected {
-                auth.set_param(key, *value);
-                changed = true;
-            }
-        }
+        caption(ui, LABEL_WIDTH, RichText::new(label).color(colors().dim));
+        changed = widgets::segmented(ui, &mut picked, &values);
     });
+    ui.add_space(8.0);
+    if changed {
+        auth.set_param(key, picked);
+    }
     changed
 }
 
@@ -584,7 +672,11 @@ fn oauth2(ui: &mut Ui, id: Id, auth: &mut Auth, variables: &Variables) -> bool {
         .filter(|grant| !grant.is_empty())
         .unwrap_or_else(|| GRANTS[0].0.into());
     ui.horizontal(|ui| {
-        caption(ui, 110.0, RichText::new("Grant type").color(theme::MUTED));
+        caption(
+            ui,
+            LABEL_WIDTH,
+            RichText::new("Grant type").color(colors().dim),
+        );
         let name = GRANTS.iter().find(|(kind, _)| *kind == grant);
         let combo = ComboBox::from_id_salt(id.with("grant"))
             .selected_text(name.map_or(grant.as_str(), |(_, name)| name))
@@ -630,7 +722,7 @@ fn oauth2(ui: &mut Ui, id: Id, auth: &mut Auth, variables: &Variables) -> bool {
             _ => continue,
         };
         ui.horizontal(|ui| {
-            ui.add_space(118.0);
+            ui.add_space(LABEL_WIDTH + 8.0);
             ui.weak(hint);
         });
         ui.add_space(4.0);
@@ -684,18 +776,20 @@ fn token(
             .expires
             .map(|expires| expires.saturating_duration_since(std::time::Instant::now()));
         match left.map(|left| left.as_secs() / 60) {
-            None => ui.colored_label(theme::GOOD, "Token received"),
-            Some(0) => ui.colored_label(theme::GOOD, "Token received; expires within a minute"),
+            None => ui.colored_label(colors().ok, "Token received"),
+            Some(0) => ui.colored_label(colors().ok, "Token received; expires within a minute"),
             Some(minutes) => ui.colored_label(
-                theme::GOOD,
+                colors().ok,
                 format!("Token received; expires in {minutes} min"),
             ),
         };
     });
+    ui.add_space(4.0);
     ui.weak("Tokens are kept until you close the app, and never written to your files.");
+    ui.add_space(8.0);
 }
 
-/// A code editor filling the rest of the pane.
+/// A code editor with line numbers, filling the rest of the pane.
 pub(crate) fn code(
     ui: &mut Ui,
     id: Id,
@@ -703,28 +797,50 @@ pub(crate) fn code(
     language: Language,
     hint: &'static str,
 ) -> bool {
-    let mut changed = false;
-    theme::surface(theme::INPUT_DARK).show(ui, |ui| {
-        ScrollArea::vertical()
-            .id_salt(id)
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                let mut layouter = syntax::code_layouter(language);
-                let editor = ui.add_sized(
-                    ui.available_size(),
-                    TextEdit::multiline(text)
-                        .id(id.with("text"))
-                        .code_editor()
-                        .background_color(Color32::TRANSPARENT)
-                        .margin(vec2(8.0, 6.0))
-                        .desired_width(f32::INFINITY)
-                        .hint_text(RichText::new(hint).color(theme::FAINT))
-                        .layouter(&mut layouter),
-                );
-                changed = theme::named(editor, "Code").changed();
-            });
-    });
-    changed
+    let digits = (text.lines().count().max(1)).to_string().len().max(2);
+    let gutter = 28.0 + 8.0 * digits as f32;
+    let hint = RichText::new(hint).font(theme::mono(syntax::CODE_SIZE));
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let mut layouter = syntax::code_layouter(language);
+            let output = TextEdit::multiline(text)
+                .id(id.with("text"))
+                .code_editor()
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    left: gutter as i8,
+                    right: 16,
+                    top: 8,
+                    bottom: 8,
+                }))
+                .min_size(ui.available_size())
+                .desired_width(f32::INFINITY)
+                .hint_text(hint.color(colors().faint))
+                .layouter(&mut layouter)
+                .show(ui);
+            let mut number = 1;
+            let mut starts = true;
+            for row in &output.galley.rows {
+                if starts {
+                    let at = output.galley_pos + vec2(0.0, row.rect().center().y);
+                    if ui.clip_rect().y_range().expand(12.0).contains(at.y) {
+                        ui.painter().text(
+                            pos2(at.x - 12.0, at.y),
+                            Align2::RIGHT_CENTER,
+                            number,
+                            theme::mono(syntax::CODE_SIZE),
+                            colors().faint,
+                        );
+                    }
+                    number += 1;
+                }
+                starts = row.ends_with_newline;
+            }
+            let response = output.response.response.clone();
+            theme::named(response, "Code").changed()
+        })
+        .inner
 }
 
 /// List what scripts have changed. Returns the values the user wants in the
@@ -734,47 +850,57 @@ pub(crate) fn session_values(ui: &mut Ui, session: &mut SessionValues) -> Change
     if session.is_empty() {
         return keep;
     }
-    ui.add_space(14.0);
-    ui.horizontal(|ui| {
-        ui.label("Set by scripts");
-        ui.weak("Used until you close the app; not saved in the file.");
-        if ui
-            .button("Keep all")
-            .on_hover_text("Put these in the file")
-            .clicked()
-        {
-            keep.extend(std::mem::take(session));
-        }
-        if ui.button("Discard all").clicked() {
-            session.clear();
-        }
-    });
-    ui.add_space(6.0);
     let mut done = None;
-    for (key, value) in session.iter() {
+    padded(ui, |ui| {
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if ui.small_button("Keep").clicked() {
-                keep.push((key.clone(), value.clone()));
-                done = Some(key.clone());
+            ui.label("Set by scripts");
+            ui.weak("Used until you close the app; not saved in the file.");
+            if ui
+                .button("Keep all")
+                .on_hover_text("Put these in the file")
+                .clicked()
+            {
+                keep.extend(std::mem::take(session));
             }
-            if ui.small_button("Discard").clicked() {
-                done = Some(key.clone());
-            }
-            ui.monospace(key);
-            match value {
-                Some(value) => {
-                    let text = RichText::new(display_value(value)).monospace();
-                    ui.add(egui::Label::new(text.color(theme::MUTED)).truncate());
-                }
-                None => {
-                    ui.weak("removed");
-                }
+            if ui.button("Discard all").clicked() {
+                session.clear();
             }
         });
-        ui.add_space(3.0);
-    }
+        ui.add_space(6.0);
+        for (key, value) in session.iter() {
+            ui.horizontal(|ui| {
+                if ui.small_button("Keep").clicked() {
+                    keep.push((key.clone(), value.clone()));
+                    done = Some(key.clone());
+                }
+                if ui.small_button("Discard").clicked() {
+                    done = Some(key.clone());
+                }
+                ui.monospace(key);
+                match value {
+                    Some(value) => {
+                        let text = RichText::new(display_value(value)).monospace();
+                        ui.add(egui::Label::new(text.color(colors().dim)).truncate());
+                    }
+                    None => {
+                        ui.weak("removed");
+                    }
+                }
+            });
+            ui.add_space(3.0);
+        }
+    });
     if let Some(key) = done {
         session.remove(&key);
     }
     keep
+}
+
+/// Room around what is not a table or an editor.
+pub(crate) fn padded<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .show(ui, content)
+        .inner
 }

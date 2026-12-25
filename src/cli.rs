@@ -18,7 +18,7 @@ pub(crate) struct Cli {
 pub(crate) enum Command {
     /// Run a collection from the command line
     Run(Box<RunArgs>),
-    /// Show the license of the bundled Postman script sandbox
+    /// Show the licenses of the bundled script sandbox and fonts
     Licenses,
 }
 

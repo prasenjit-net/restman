@@ -1,6 +1,6 @@
 //! Turns response bodies and source text into something readable.
 use serde::de::IgnoredAny;
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 /// Longer lines are broken for display; laying out a megabyte in one row would
 /// stall the window.
@@ -10,6 +10,8 @@ const MAX_LINE: usize = 2000;
 pub(crate) enum Language {
     Json,
     JavaScript,
+    /// Commands and Python, with `#` for comments.
+    Shell,
     #[default]
     Plain,
 }
@@ -22,6 +24,9 @@ pub(crate) struct BodyText {
     pub(crate) raw: Vec<String>,
     /// Indented, if the format is known.
     pub(crate) pretty: Option<Vec<String>>,
+    /// For each line of `pretty`.
+    pub(crate) nodes: Vec<Node>,
+    grid: OnceLock<Option<Grid>>,
     pub(crate) binary: bool,
 }
 
@@ -52,27 +57,216 @@ impl BodyText {
                 Language::Plain
             },
             raw: lines(&text),
+            nodes: pretty.as_deref().map(nodes).unwrap_or_default(),
             pretty: pretty.map(|text| lines(&text)),
+            grid: OnceLock::new(),
             binary: false,
         }
+    }
+
+    /// The list of objects in it, worked out when first asked for.
+    pub(crate) fn grid(&self) -> Option<&Grid> {
+        let grid = || Grid::new(self.pretty.as_deref()?, &self.nodes);
+        self.grid.get_or_init(grid).as_ref()
+    }
+
+    /// Where in the JSON a line of `pretty` is, such as `$.items[2].name`.
+    pub(crate) fn path(&self, line: usize) -> String {
+        let (Some(lines), Some(node)) = (&self.pretty, self.nodes.get(line)) else {
+            return String::new();
+        };
+        let mut steps = Vec::new();
+        let mut at = node.start;
+        while let Some(parent) = self.nodes[at].parent {
+            steps.push(match key_of(&lines[at]) {
+                Some((key, _)) if lines[parent].ends_with('{') => {
+                    let plain =
+                        |letter: char| letter.is_alphanumeric() || matches!(letter, '_' | '$');
+                    match serde_json::from_str::<String>(key) {
+                        Ok(name) if !name.is_empty() && name.chars().all(plain) => {
+                            format!(".{name}")
+                        }
+                        _ => format!("[{key}]"),
+                    }
+                }
+                _ => format!("[{}]", self.nodes[at].index),
+            });
+            at = parent;
+        }
+        steps.push("$".into());
+        steps.reverse();
+        steps.concat()
+    }
+}
+
+/// What a line of indented JSON belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Node {
+    /// The line its value starts on: another one for closing brackets, and for
+    /// the rest of a line that was broken.
+    pub(crate) start: usize,
+    /// The line that opens the object or list it is in.
+    parent: Option<usize>,
+    /// Its place in there.
+    index: usize,
+    /// For a line that opens an object or list, the one that closes it.
+    pub(crate) end: Option<usize>,
+}
+
+impl Node {
+    /// Whether it is directly in what this line opens.
+    pub(crate) fn is_child(&self, opener: usize) -> bool {
+        self.parent == Some(opener)
+    }
+}
+
+fn nodes(pretty: &str) -> Vec<Node> {
+    let mut nodes: Vec<Node> = Vec::new();
+    // The lines that opened what we are in, and how much there was so far.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for line in pretty.lines() {
+        let at = nodes.len();
+        let closing = line.trim_start().starts_with(['}', ']']);
+        let node = match open.last_mut() {
+            Some((start, _)) if closing => {
+                let start = *start;
+                nodes[start].end = Some(at);
+                open.pop();
+                Node {
+                    end: None,
+                    ..nodes[start]
+                }
+            }
+            parent => {
+                let parent = parent.map(|(line, count)| {
+                    *count += 1;
+                    (*line, *count - 1)
+                });
+                Node {
+                    start: at,
+                    parent: parent.map(|(line, _)| line),
+                    index: parent.map_or(0, |(_, index)| index),
+                    end: None,
+                }
+            }
+        };
+        nodes.extend(std::iter::repeat_n(node, pieces(line).count()));
+        if line.ends_with(['{', '[']) {
+            open.push((at, 0));
+        }
+    }
+    nodes
+}
+
+/// The key at the start of a line of indented JSON, quoted, and what follows.
+fn key_of(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    if !line.starts_with('"') {
+        return None;
+    }
+    let end = string_end(line, '"');
+    Some((&line[..end], line[end..].strip_prefix(": ")?))
+}
+
+/// Objects in rows, their fields in columns.
+pub(crate) struct Grid {
+    pub(crate) columns: Vec<String>,
+    /// Empty for fields that an object lacks.
+    pub(crate) rows: Vec<Vec<String>>,
+}
+
+impl Grid {
+    /// More would not be readable anyway.
+    const COLUMNS: usize = 60;
+
+    fn new(lines: &[String], nodes: &[Node]) -> Option<Self> {
+        let children = |parent: usize| {
+            let end = nodes[parent].end.unwrap_or(parent + 1);
+            let next = move |at: &usize| {
+                let mut next = nodes[*at].end.unwrap_or(*at) + 1;
+                while next < end && nodes[next].start != next {
+                    next += 1;
+                }
+                (next < end).then_some(next)
+            };
+            std::iter::successors((parent + 1 < end).then_some(parent + 1), next)
+        };
+        let is_list = |line: usize| {
+            lines[line].ends_with('[')
+                && children(line)
+                    .next()
+                    .is_some_and(|child| lines[child].ends_with('{'))
+        };
+        let list = if is_list(0) {
+            0
+        } else {
+            children(0).find(|line| is_list(*line))?
+        };
+        let mut grid = Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+        for object in children(list).filter(|line| lines[*line].ends_with('{')) {
+            let mut row = vec![String::new(); grid.columns.len()];
+            for field in children(object) {
+                let Some((key, first)) = key_of(&lines[field]) else {
+                    continue;
+                };
+                let name = serde_json::from_str(key).unwrap_or_else(|_| key.to_owned());
+                let known = grid.columns.iter().position(|column| *column == name);
+                let column = known.unwrap_or_else(|| {
+                    if grid.columns.len() < Self::COLUMNS {
+                        grid.columns.push(name);
+                        row.push(String::new());
+                        grid.columns.len() - 1
+                    } else {
+                        usize::MAX
+                    }
+                });
+                let mut text = first.to_owned();
+                for line in &lines[field + 1..=nodes[field].end.unwrap_or(field)] {
+                    if text.len() > 200 {
+                        text.push('…');
+                        break;
+                    }
+                    text.push_str(line.trim_start());
+                    if line.ends_with(',') {
+                        text.push(' ');
+                    }
+                }
+                if let Some(cell) = row.get_mut(column) {
+                    text.truncate(text.trim_end().trim_end_matches(',').len());
+                    *cell = text;
+                }
+            }
+            grid.rows.push(row);
+        }
+        for row in &mut grid.rows {
+            row.resize(grid.columns.len(), String::new());
+        }
+        Some(grid)
     }
 }
 
 fn lines(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut rest = line;
-        while rest.len() > MAX_LINE {
-            let mut end = MAX_LINE;
-            while !rest.is_char_boundary(end) {
-                end -= 1;
-            }
-            out.push(rest[..end].to_owned());
-            rest = &rest[end..];
+    text.lines().flat_map(pieces).map(str::to_owned).collect()
+}
+
+/// A line in parts that are not too long; at least one.
+fn pieces(line: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(line);
+    std::iter::from_fn(move || {
+        let line = rest?;
+        if line.len() <= MAX_LINE {
+            return rest.take();
         }
-        out.push(rest.to_owned());
-    }
-    out
+        let mut end = MAX_LINE;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        rest = Some(&line[end..]);
+        Some(&line[..end])
+    })
 }
 
 /// Indent a JSON object or array. Works on the text itself so that numbers,
@@ -178,6 +372,10 @@ const KEYWORDS: [&str; 34] = [
     "yield",
 ];
 
+const SHELL_KEYWORDS: [&str; 8] = [
+    "False", "None", "True", "curl", "from", "import", "open", "print",
+];
+
 /// Split source text into colored pieces that together cover all of it.
 pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token)> {
     let mut tokens: Vec<(Range<usize>, Token)> = Vec::new();
@@ -185,6 +383,7 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
     while let Some(first) = text[position..].chars().next() {
         let rest = &text[position..];
         let script = language == Language::JavaScript;
+        let shell = language == Language::Shell;
         let word = |rest: &str| {
             rest.find(|next: char| !next.is_alphanumeric() && next != '_' && next != '$')
                 .unwrap_or(rest.len())
@@ -202,11 +401,22 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
                 next.map_or(rest.len(), |at| at + first.len_utf8()),
                 Token::Plain,
             )
-        } else if first == '"' || (script && matches!(first, '\'' | '`')) {
-            let end = string_end(rest, first);
+        } else if first == '"'
+            || (script && matches!(first, '\'' | '`'))
+            || (shell && first == '\'')
+        {
+            let end = match shell && first == '\'' {
+                // Commands have no escapes in these, and they may span lines.
+                true => rest[1..].find('\'').map_or(rest.len(), |at| at + 2),
+                false => string_end(rest, first),
+            };
             let key = language == Language::Json && rest[end..].trim_start().starts_with(':');
             (end, if key { Token::Key } else { Token::Text })
         } else if script && rest.starts_with("//") {
+            (rest.find('\n').unwrap_or(rest.len()), Token::Comment)
+        } else if shell && rest.starts_with(r"\'") {
+            (2, Token::Plain)
+        } else if shell && first == '#' && !text[..position].ends_with(|last: char| last != '\n') {
             (rest.find('\n').unwrap_or(rest.len()), Token::Comment)
         } else if script && rest.starts_with("/*") {
             let end = rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
@@ -216,7 +426,11 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
             (rest.find(number).unwrap_or(rest.len()), Token::Number)
         } else if first.is_alphabetic() || matches!(first, '_' | '$') {
             let end = word(rest);
-            let keyword = KEYWORDS.contains(&&rest[..end]);
+            let keyword = if shell {
+                SHELL_KEYWORDS.contains(&&rest[..end])
+            } else {
+                KEYWORDS.contains(&&rest[..end])
+            };
             (
                 end,
                 if keyword {
@@ -287,9 +501,39 @@ mod tests {
     }
 
     #[test]
+    fn json_lines_know_their_place() {
+        let long = "x".repeat(MAX_LINE * 2);
+        let text = format!(
+            r#"{{"a b":[1,{{"c":{{}}}}],"long":"{long}","d":{{"e":[]}},"n":[{{"x":1.50,"y":[1,2]}},{{"z":"v,"}}]}}"#
+        );
+        let body = BodyText::new(None, text.as_bytes());
+        let lines = body.pretty.as_ref().unwrap();
+        assert_eq!(lines.len(), body.nodes.len());
+        let at = |text: &str| lines.iter().position(|line| line.contains(text)).unwrap();
+        assert_eq!(body.path(0), "$");
+        assert_eq!(body.path(lines.len() - 1), "$");
+        assert_eq!(body.path(at("\"c\"")), "$[\"a b\"][1].c");
+        assert_eq!(body.path(at("\"long\"") + 1), "$.long");
+        assert_eq!(body.path(at("\"e\"")), "$.d.e");
+        assert_eq!(body.path(at("\"d\"") + 2), "$.d", "closing bracket");
+        assert_eq!(body.nodes[0].end, Some(lines.len() - 1));
+        let grid = body.grid().unwrap();
+        assert_eq!(grid.columns, ["x", "y", "z"]);
+        assert_eq!(grid.rows, [["1.50", "[1, 2]", ""], ["", "", "\"v,\""]]);
+        for none in ["[1]", "{}", "[]", "{\"a\": 1}", "plain"] {
+            assert!(BodyText::new(None, none.as_bytes()).grid().is_none());
+        }
+    }
+
+    #[test]
     fn tokens_cover_the_text() {
         let script = "const a = 'it\\'s'; // é\npm.test(`x\n${1}`, 0x1F); /* open";
-        for language in [Language::Json, Language::JavaScript, Language::Plain] {
+        for language in [
+            Language::Json,
+            Language::JavaScript,
+            Language::Shell,
+            Language::Plain,
+        ] {
             for text in [
                 script,
                 "",

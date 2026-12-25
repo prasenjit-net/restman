@@ -9,7 +9,7 @@ pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
     #[allow(unused_mut, reason = "changed on macOS only")]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 760.0])
+            .with_inner_size([1360.0, 860.0])
             .with_min_inner_size([720.0, 480.0])
             .with_icon(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/restman.png"))
@@ -17,6 +17,15 @@ pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
             ),
         ..Default::default()
     };
+    // The app draws its own title bar, with the system's buttons on top.
+    #[cfg(target_os = "macos")]
+    {
+        options.viewport = options
+            .viewport
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false);
+    }
     // The default menu's Quit ends the process without a chance to save. The
     // app handles the shortcut itself.
     #[cfg(target_os = "macos")]
