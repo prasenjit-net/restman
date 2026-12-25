@@ -77,8 +77,9 @@ cookies, compression, timeouts, TLS, and `restman run`.
 - OAuth 2.0, Digest and AWS Signature authentication — done.
 - Client certificates, proxies, HTTP/2 — done.
 - macOS disk image — built and tried by hand.
-- Windows and Linux installers — open: the release workflow builds them, but it
-  has never run.
+- Linux packages — tried on Debian 12 and Fedora (ARM64); the tests pass on
+  Linux.
+- Windows installer — open: the release workflow builds it, but it has never run.
 
 ## Not planned for the first version
 
@@ -89,4 +90,4 @@ WebSocket, and a GraphQL schema explorer. GraphQL request bodies are supported.
 
 - **Script compatibility** is the hardest part, since collections rely on many
   corners of Postman's JavaScript environment.
-- **Windows** is compiled and tested only in CI, and has not been tried by hand.
+- **Windows** has never been built or tried; CI is set up to do so.
