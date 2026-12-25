@@ -255,6 +255,14 @@ fn lines(text: &str) -> Vec<String> {
     text.lines().flat_map(pieces).map(str::to_owned).collect()
 }
 
+/// At most `limit` letters of a name.
+pub(crate) fn shortened(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
+    }
+}
+
 /// A line in parts that are not too long; at least one.
 fn pieces(line: &str) -> impl Iterator<Item = &str> {
     let mut rest = Some(line);
