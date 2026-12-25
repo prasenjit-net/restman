@@ -29,7 +29,7 @@ in Rust that behaves like Postman's.
 | --- | --- |
 | `crates/collection` | Collection and environment model; no I/O |
 | `crates/store` | Loading and atomic saving |
-| `crates/engine` | Variables, auth, bodies, HTTP, run loop |
+| `crates/engine` | Variables, auth, bodies, HTTP, proxies, run loop |
 | `crates/sandbox` | JavaScript runtime and the `pm.*` API |
 | `crates/convert` | cURL import and code generation |
 | `crates/test-server` | Recording HTTP server used by tests |
@@ -74,9 +74,11 @@ cookies, compression, timeouts, TLS, and `restman run`.
 
 ### 6. More auth, networking and release
 
-- OAuth 2.0, Digest and AWS Signature authentication.
-- Client certificates, proxies, HTTP/2.
-- Tested installers for macOS, Windows and Linux.
+- OAuth 2.0, Digest and AWS Signature authentication — done.
+- Client certificates, proxies, HTTP/2 — done.
+- macOS disk image — built and tried by hand.
+- Windows and Linux installers — open: the release workflow builds them, but it
+  has never run.
 
 ## Not planned for the first version
 

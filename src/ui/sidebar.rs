@@ -151,6 +151,8 @@ fn file_menu(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
     let can_save = app.active_file().is_some();
     item(ui, can_save, "Save", Command::Save);
     item(ui, can_save, "Save as…", Command::SaveAs);
+    ui.separator();
+    item(ui, true, "Settings…", Command::AskSettings);
 }
 
 fn add_menu(ui: &mut Ui, parent: &ItemPath, commands: &mut Vec<Command>) {

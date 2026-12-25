@@ -51,9 +51,15 @@ fn curl(request: &Outline) -> String {
         let _ = write!(out, " -X {}", shell(&request.method));
     }
     let _ = write!(out, " {}", shell(&request.url));
+    if request.digest.is_some() {
+        out.push_str(" --digest");
+    }
     let mut option = |name: &str, value: &str| {
         let _ = write!(out, " \\\n  {name} {}", shell(value));
     };
+    if let Some((user, password)) = &request.digest {
+        option("-u", &format!("{user}:{password}"));
+    }
     for (name, value) in &request.headers {
         if value.is_empty() {
             option("-H", &format!("{name};"));
@@ -133,6 +139,9 @@ fn headers(request: &Outline, indent: &str) -> String {
 
 fn javascript(request: &Outline) -> String {
     let mut out = String::new();
+    if request.digest.is_some() {
+        out.push_str("// fetch() has no Digest authentication, so this lacks the credentials.\n");
+    }
     let mut body = None;
     match &request.body {
         None => {}
@@ -200,9 +209,17 @@ fn javascript(request: &Outline) -> String {
 }
 
 fn python(request: &Outline) -> String {
-    let mut out = String::from("import requests\n\nresponse = requests.request(\n");
+    let mut out = String::from("import requests\n");
+    if request.digest.is_some() {
+        out.push_str("from requests.auth import HTTPDigestAuth\n");
+    }
+    out.push_str("\nresponse = requests.request(\n");
     let _ = writeln!(out, "    {},", literal(&request.method));
     let _ = writeln!(out, "    {},", literal(&request.url));
+    if let Some((user, password)) = &request.digest {
+        let (user, password) = (literal(user), literal(password));
+        let _ = writeln!(out, "    auth=HTTPDigestAuth({user}, {password}),");
+    }
     if !request.headers.is_empty() {
         let _ = writeln!(
             out,

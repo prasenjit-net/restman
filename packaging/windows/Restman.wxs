@@ -12,13 +12,16 @@
     <MediaTemplate EmbedCab="yes" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="ProgramFilesFolder">
+      <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Restman">
           <Component Id="RestmanExecutable" Guid="*">
-            <File Id="restmanExe" Source="$(var.SourceDir)\restman.exe" KeyPath="yes" />
+            <File Id="restmanExe" Source="$(var.SourceDir)\restman.exe" KeyPath="yes">
+              <Shortcut Id="startMenu" Directory="ProgramMenuFolder" Name="Restman" WorkingDirectory="INSTALLFOLDER" Advertise="yes" />
+            </File>
           </Component>
         </Directory>
       </Directory>
+      <Directory Id="ProgramMenuFolder" />
     </Directory>
 
     <Feature Id="Restman" Title="Restman" Level="1">

@@ -128,7 +128,7 @@ impl Report {
 impl Execution {
     fn event(&mut self, event: &Event) {
         match event {
-            Event::Sending { request } => {
+            Event::Sending { request } | Event::Answering { request } => {
                 self.request = Some(json!({"method": request.method, "url": request.url.as_str()}));
             }
             Event::Received { response } => {

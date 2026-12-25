@@ -1,9 +1,9 @@
 //! A resolved request that still names its files, for generating code.
 use crate::{
-    PrepareError, Step, Variables, body,
-    prepare::{Head, body_of, head, parse_url},
+    PrepareError, PreparedRequest, Step, Variables, body,
+    prepare::{self, Head, body_of, head, parse_url},
 };
-use restman_collection::{Body, FileBody, FileSource};
+use restman_collection::{Body, FileBody, FileSource, display_value};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,6 +13,8 @@ pub struct Outline {
     /// Those set by the user or needed by the body; none that every client adds.
     pub headers: Vec<(String, String)>,
     pub body: Option<OutlineBody>,
+    /// Name and password for Digest authentication.
+    pub digest: Option<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,12 +76,45 @@ pub fn outline(step: &Step, variables: &Variables) -> Result<Outline, PrepareErr
     if let Some(content_type) = content_type.filter(|_| !has_type) {
         headers.push(("Content-Type".into(), content_type));
     }
-    Ok(Outline {
+    let kind = step.auth.map(|auth| auth.kind.as_str());
+    let mut outline = Outline {
         method,
         url: parse_url(&url).map_or(url, String::from),
         headers,
         body,
-    })
+        digest: None,
+    };
+    if kind == Some("awsv4") {
+        sign(&mut outline, step, variables)?;
+    }
+    if let Some(auth) = step.auth.filter(|auth| auth.kind == "digest") {
+        let param = |name: &str| {
+            let value = auth.param(name).map(display_value).unwrap_or_default();
+            variables.resolve(&value)
+        };
+        outline.digest = Some((param("username"), param("password")));
+    }
+    Ok(outline)
+}
+
+/// Sign as of now; AWS accepts such a signature for some minutes.
+fn sign(outline: &mut Outline, step: &Step, variables: &Variables) -> Result<(), PrepareError> {
+    let body = match &outline.body {
+        None => None,
+        Some(OutlineBody::Text(text)) => Some(text.clone().into_bytes()),
+        Some(_) => return Err(PrepareError::NoCode("AWS signatures over files")),
+    };
+    let mut request = PreparedRequest {
+        method: outline.method.clone(),
+        url: parse_url(&outline.url)?,
+        headers: std::mem::take(&mut outline.headers),
+        body,
+        unresolved: Vec::new(),
+    };
+    prepare::sign(&mut request, step, variables)?;
+    outline.url = request.url.into();
+    outline.headers = request.headers;
+    Ok(())
 }
 
 fn multipart(body: &Body, variables: &Variables) -> Option<OutlineBody> {

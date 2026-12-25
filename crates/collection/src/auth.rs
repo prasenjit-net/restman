@@ -56,7 +56,14 @@ impl Auth {
             Some(param) => {
                 param.insert("value".into(), value);
             }
-            None => params.push(json!({"key": key, "value": value, "type": "string"})),
+            None => {
+                let kind = match value {
+                    Value::Bool(_) => "boolean",
+                    Value::Array(_) | Value::Object(_) => "any",
+                    _ => "string",
+                };
+                params.push(json!({"key": key, "value": value, "type": kind}));
+            }
         }
     }
 }

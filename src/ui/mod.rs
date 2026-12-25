@@ -7,6 +7,7 @@ mod fields;
 mod request;
 mod response;
 mod runner;
+mod settings;
 mod sidebar;
 mod syntax;
 pub(crate) mod theme;
@@ -20,7 +21,7 @@ use eframe::egui::{
     RichText, ScrollArea, Sense, Ui, vec2,
 };
 use restman_collection::{Item, RequestItem};
-use restman_engine::{CookieJar, Variables};
+use restman_engine::{CookieJar, Tokens, Variables};
 
 pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Command>) {
     dialog::show(app, &ui.ctx().clone(), commands);
@@ -243,6 +244,8 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         tabs,
         active,
         cookies,
+        tokens,
+        token_request,
         drafts,
         runner,
         runner_view,
@@ -254,6 +257,11 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             welcome(ui, collection.is_some(), commands);
         });
         return;
+    };
+    let session = Session {
+        cookies,
+        tokens,
+        requesting_token: token_request.is_some(),
     };
     let mut changed = false;
     match (tab.subject.clone(), collection) {
@@ -277,7 +285,7 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
                     &mut draft.item,
                     &inherited,
                     &variables,
-                    cookies,
+                    &session,
                     commands,
                 );
                 draft.changed |= changed;
@@ -290,10 +298,11 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             let inherited = request::inherited_text(open, &path);
             let item = item_at_mut(&mut open.file.document.content.item, &path);
             if let Some(Item::Request(item)) = item {
-                changed = request_tab(ui, tab, item, &inherited, &variables, cookies, commands);
+                changed = request_tab(ui, tab, item, &inherited, &variables, &session, commands);
             } else {
                 pane(ui, |ui| {
-                    changed = request::container(ui, tab, &path, open, &variables)
+                    changed =
+                        request::container(ui, tab, &path, open, &variables, &session, commands)
                 });
             }
             open.file.dirty |= changed;
@@ -303,6 +312,14 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
     tab.preview &= !changed;
 }
 
+/// What requests share while the app is open.
+pub(crate) struct Session<'a> {
+    pub(crate) cookies: &'a CookieJar,
+    pub(crate) tokens: &'a Tokens,
+    /// An access token is on its way.
+    pub(crate) requesting_token: bool,
+}
+
 /// A request with its response below.
 fn request_tab(
     ui: &mut Ui,
@@ -310,17 +327,17 @@ fn request_tab(
     item: &mut RequestItem,
     inherited: &str,
     variables: &Variables,
-    cookies: &CookieJar,
+    session: &Session,
     commands: &mut Vec<Command>,
 ) -> bool {
     lower_pane(ui, "response", |ui| {
-        response::show(ui, tab, cookies, commands)
+        response::show(ui, tab, session.cookies, commands)
     });
     let mut changed = false;
     pane(ui, |ui| {
         changed = request::address(ui, tab, item, variables, commands);
         ui.add_space(8.0);
-        changed |= request::sections(ui, tab, item, inherited, variables, commands);
+        changed |= request::sections(ui, tab, item, inherited, variables, session, commands);
     });
     changed
 }

@@ -5,7 +5,7 @@ use crate::{
     sender::{Background, Changes, Exchange, Poll, changes},
 };
 use restman_collection::Collection;
-use restman_engine::{CookieJar, Event, RunOptions, Scope, Summary, Variables, parse_data, run};
+use restman_engine::{Event, RunOptions, Scope, Summary, Variables, parse_data, run};
 use std::{
     cell::RefCell,
     collections::HashSet,
@@ -139,8 +139,7 @@ impl Runner {
         collection: Collection,
         variables: Variables,
         environment: Option<u64>,
-        cookies: CookieJar,
-        working_dir: PathBuf,
+        options: RunOptions,
         wake: impl Fn() + Clone + Send + 'static,
     ) {
         let requests = self
@@ -150,7 +149,6 @@ impl Runner {
             .map(|(index, _)| index)
             .collect();
         let options = RunOptions {
-            cookies,
             iterations: Some(self.iterations),
             data: self
                 .data
@@ -160,8 +158,7 @@ impl Runner {
             requests: Some(requests),
             bail: self.bail,
             delay: Duration::from_millis(self.delay),
-            working_dir,
-            ..RunOptions::default()
+            ..options
         };
         self.selected = None;
         self.state = State::Running(Running {

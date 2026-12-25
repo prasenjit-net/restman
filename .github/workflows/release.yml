@@ -122,7 +122,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\restman.exe "dist\Restman-v$env:RELEASE_VERSION-windows-$env:RUNNER_ARCH.exe"
           $wixObject = Join-Path $env:RUNNER_TEMP "Restman.wixobj"
-          & "$env:WIX_BIN\candle.exe" -nologo "-dSourceDir=$PWD\target\release" "-dVersion=$env:RELEASE_VERSION" packaging\windows\Restman.wxs -out $wixObject
+          & "$env:WIX_BIN\candle.exe" -nologo -arch x64 "-dSourceDir=$PWD\target\release" "-dVersion=$env:RELEASE_VERSION" packaging\windows\Restman.wxs -out $wixObject
           if ($LASTEXITCODE -ne 0) { throw "WiX candle failed with exit code $LASTEXITCODE" }
           & "$env:WIX_BIN\light.exe" -nologo -spdb -out "dist\Restman-v$env:RELEASE_VERSION-windows-$env:RUNNER_ARCH.msi" $wixObject
           if ($LASTEXITCODE -ne 0) { throw "WiX light failed with exit code $LASTEXITCODE" }

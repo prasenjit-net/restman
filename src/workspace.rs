@@ -1,5 +1,5 @@
 //! What the app remembers between sessions, in the user's data folder.
-use crate::history::History;
+use crate::{history::History, settings::Settings};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env, fs,
@@ -53,6 +53,10 @@ impl Storage {
         self.load("history.json").unwrap_or_default()
     }
 
+    pub(crate) fn settings(&self) -> Settings {
+        self.load("settings.json").unwrap_or_default()
+    }
+
     /// None if there is nothing usable, such as on the first start.
     fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         let text = fs::read_to_string(self.directory.join(name)).ok()?;
@@ -65,6 +69,10 @@ impl Storage {
 
     pub(crate) fn save_history(&self, history: &History) -> Result<(), String> {
         self.save("history.json", history)
+    }
+
+    pub(crate) fn save_settings(&self, settings: &Settings) -> Result<(), String> {
+        self.save("settings.json", settings)
     }
 
     fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {

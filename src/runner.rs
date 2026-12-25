@@ -1,11 +1,12 @@
 //! `restman run`: a collection run printed to the terminal.
 use crate::{
-    cli::{Reporter, RunArgs},
+    cli::{Reporter, RunArgs, Version},
     report::Report,
 };
 use restman_collection::{Document, Environment, EnvironmentValue};
 use restman_engine::{
-    ClientOptions, Event, RunOptions, Scope, Summary, Variables, parse_data, run as run_engine,
+    ClientCertificate, ClientOptions, Event, HttpVersion, ProxySettings, RunOptions, Scope,
+    Summary, Variables, parse_data, run as run_engine,
 };
 use serde_json::Value;
 use std::{
@@ -52,6 +53,17 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
             follow_redirects: !args.ignore_redirects,
             verify_certificates: !args.insecure,
             timeout: args.timeout_request.map(Duration::from_millis),
+            http_version: match args.http_version {
+                Version::Http1 => HttpVersion::Http1,
+                Version::Auto => HttpVersion::Auto,
+                Version::Http2 => HttpVersion::Http2,
+            },
+            proxy: match (ProxySettings::from_env(), &args.proxy) {
+                (env, None) => env,
+                (env, Some(address)) => ProxySettings::single(address, &env.bypass),
+            },
+            certificates: certificates(args)?,
+            extra_roots: args.ssl_extra_ca_certs.clone(),
         },
         iterations: args.iteration_count,
         data,
@@ -114,6 +126,43 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
         }
     }
     Ok(summary)
+}
+
+/// Those of the list come first, as in Newman.
+fn certificates(args: &RunArgs) -> Result<Vec<ClientCertificate>, String> {
+    let mut certificates = Vec::new();
+    if let Some(path) = &args.ssl_client_cert_list {
+        let failed = |error: String| format!("cannot use {}: {error}", path.display());
+        let text = fs::read_to_string(path).map_err(|error| failed(error.to_string()))?;
+        let list: Value = serde_json::from_str(&text).map_err(|error| failed(error.to_string()))?;
+        let list = list
+            .as_array()
+            .ok_or_else(|| failed("expected a list".into()))?;
+        for entry in list {
+            let source = |name: &str| entry[name]["src"].as_str().map(PathBuf::from);
+            certificates.push(ClientCertificate {
+                matches: entry["matches"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pattern| pattern.as_str().map(str::to_owned))
+                    .collect(),
+                certificate: source("cert")
+                    .ok_or_else(|| failed("an entry has no cert.src".into()))?,
+                key: source("key"),
+                passphrase: entry["passphrase"].as_str().unwrap_or_default().into(),
+            });
+        }
+    }
+    if let Some(certificate) = &args.ssl_client_cert {
+        certificates.push(ClientCertificate {
+            matches: vec!["*".into()],
+            certificate: certificate.clone(),
+            key: args.ssl_client_key.clone(),
+            passphrase: args.ssl_client_passphrase.clone().unwrap_or_default(),
+        });
+    }
+    Ok(certificates)
 }
 
 fn load(path: Option<&Path>) -> Result<Document<Environment>, String> {
@@ -298,6 +347,10 @@ impl Printer {
                         self.failure(&format!("script request {line} failed"), &error.to_string());
                     }
                 }
+            }
+            Event::Answering { .. } => {
+                let text = self.paint(DIM, "sent again with Digest credentials");
+                self.line(&format!("  {text}"));
             }
             Event::RequestFinished => {}
         }

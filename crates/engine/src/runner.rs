@@ -1,6 +1,8 @@
 use crate::{
     Client, ClientOptions, CookieJar, PrepareError, PreparedRequest, Response, Scope, SendError,
-    Step, UnknownFolder, Variables, cookies, plan, prepare,
+    Step, TokenError, Tokens, UnknownFolder, Variables, cookies, digest,
+    oauth2::ensure_token,
+    plan, prepare,
     scripts::{self, ScriptHost},
     step_for,
 };
@@ -19,6 +21,8 @@ pub struct RunOptions {
     pub client: ClientOptions,
     /// Cookies to start with; new ones are added to the same jar.
     pub cookies: CookieJar,
+    /// OAuth 2.0 access tokens to start with; new ones are added.
+    pub tokens: Tokens,
     /// None runs once, or once per data row.
     pub iterations: Option<usize>,
     /// Variables for each iteration; the last row serves any further ones.
@@ -42,6 +46,7 @@ impl Default for RunOptions {
         Self {
             client: ClientOptions::default(),
             cookies: CookieJar::default(),
+            tokens: Tokens::default(),
             iterations: None,
             data: Vec::new(),
             folders: Vec::new(),
@@ -69,6 +74,8 @@ pub enum Failure {
     Prepare(#[from] PrepareError),
     #[error(transparent)]
     Send(#[from] SendError),
+    #[error(transparent)]
+    Token(#[from] TokenError),
 }
 
 /// Progress of a run, in order.
@@ -83,6 +90,10 @@ pub enum Event<'a> {
         step: &'a Step<'a>,
     },
     Sending {
+        request: &'a PreparedRequest,
+    },
+    /// The server asked for Digest credentials, so the request goes out again.
+    Answering {
         request: &'a PreparedRequest,
     },
     Received {
@@ -330,9 +341,31 @@ impl Run<'_> {
     }
 
     async fn send(&mut self, step: &Step<'_>) -> Result<(PreparedRequest, Response), Failure> {
-        let request = prepare(step, self.variables, &self.options.working_dir)?;
+        let tokens = &self.options.tokens;
+        let auth = ensure_token(step.auth, self.variables, &mut self.client, tokens).await?;
+        let step = &Step {
+            auth: auth.as_ref().or(step.auth),
+            ..step.clone()
+        };
+        let mut request = prepare(step, self.variables, &self.options.working_dir)?;
         (self.report)(Event::Sending { request: &request });
-        let response = self.client.send(&request, &step.behavior).await?;
+        let report = &mut *self.report;
+        let summary = &mut self.summary;
+        let answering = |request: &PreparedRequest, challenge: &Response| {
+            // Newman counts the repeated request, too.
+            summary.requests += 1;
+            summary.received += challenge.transferred;
+            summary.response_time += challenge.timings.total;
+            report(Event::Answering { request });
+        };
+        let response = digest::send(
+            &mut self.client,
+            &mut request,
+            step,
+            self.variables,
+            answering,
+        )
+        .await?;
         Ok((request, response))
     }
 

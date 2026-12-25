@@ -1,6 +1,19 @@
 use restman_collection::Extra;
 use serde_json::Value;
 
+/// Which protocol to speak.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpVersion {
+    /// HTTP/1.1 only.
+    #[default]
+    Http1,
+    /// HTTP/2 where a secure server offers it.
+    Auto,
+    /// HTTP/2 only, even without TLS.
+    Http2,
+}
+
 /// Postman's `protocolProfileBehavior`: transport settings stored in the
 /// collection. None means the setting is left to the caller's defaults.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -8,6 +21,7 @@ pub struct Behavior {
     pub follow_redirects: Option<bool>,
     pub max_redirects: Option<usize>,
     pub strict_ssl: Option<bool>,
+    pub http_version: Option<HttpVersion>,
     pub follow_original_method: bool,
     pub keep_authorization: bool,
     pub remove_referer: bool,
@@ -35,6 +49,12 @@ impl Behavior {
         };
         self.follow_redirects = flag("followRedirects").or(self.follow_redirects);
         self.strict_ssl = flag("strictSSL").or(self.strict_ssl);
+        self.http_version = match settings.get("protocolVersion").and_then(Value::as_str) {
+            Some("http1") => Some(HttpVersion::Http1),
+            Some("http2") => Some(HttpVersion::Http2),
+            Some("auto") => Some(HttpVersion::Auto),
+            _ => self.http_version,
+        };
         if let Some(limit) = settings.get("maxRedirects").and_then(Value::as_u64) {
             self.max_redirects = Some(usize::try_from(limit).unwrap_or(usize::MAX));
         }

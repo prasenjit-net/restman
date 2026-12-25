@@ -1,6 +1,7 @@
 //! Connects the script sandbox to a run: what scripts see, and what they do.
 use crate::{
-    Client, Event, PreparedRequest, Response, Scope, Step, Summary, Variables, cookies, prepare,
+    Client, Event, Failure, PreparedRequest, Response, Scope, Step, Summary, Variables, cookies,
+    digest, prepare,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use restman_collection::{Body, Request, RequestItem, RequestSpec};
@@ -182,9 +183,15 @@ impl Host for ScriptHost<'_> {
             events: Vec::new(),
         };
         step.behavior.disable_body_pruning = true;
-        let prepared = prepare(&step, &Variables::default(), Path::new("."))
-            .map_err(|error| error.to_string())?;
-        let outcome = self.client.send(&prepared, &step.behavior).await;
+        let variables = Variables::default();
+        let mut prepared =
+            prepare(&step, &variables, Path::new(".")).map_err(|error| error.to_string())?;
+        let outcome = digest::send(self.client, &mut prepared, &step, &variables, |_, _| {}).await;
+        let outcome = match outcome {
+            Ok(response) => Ok(response),
+            Err(Failure::Send(error)) => Err(error),
+            Err(other) => return Err(other.to_string()),
+        };
         // As in Newman, these count like the collection's own requests.
         self.summary.requests += 1;
         match &outcome {

@@ -44,6 +44,22 @@ pub(crate) fn credential(
                 Credential::Header((key, value))
             }
         }
+        "oauth2" => {
+            let token = param("accessToken");
+            if token.is_empty() || param("tokenType").eq_ignore_ascii_case("mac") {
+                Credential::None
+            } else if param("addTokenTo") == "queryParams" {
+                Credential::Query("access_token".into(), token)
+            } else {
+                let prefix = match auth.param("headerPrefix") {
+                    Some(_) => param("headerPrefix").trim().to_owned(),
+                    None => "Bearer".into(),
+                };
+                authorization(format!("{prefix} {token}").trim_start().to_owned())
+            }
+        }
+        // These depend on the finished request.
+        "digest" | "awsv4" => Credential::None,
         other => return Err(PrepareError::UnsupportedAuth(other.into())),
     })
 }

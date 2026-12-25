@@ -6,17 +6,21 @@ use crate::{
         path_after_remove, remove_item,
     },
     run::{News, Runner, State, working_dir},
-    sender::{self, Changes, ConsoleLine, Exchange, Job, Pending},
+    sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Pending, Poll},
+    settings::{Settings, SettingsFile},
     ui,
     workspace::{Storage, Workspace, absolute},
 };
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use restman_collection::{
-    Body, Collection, Environment, EnvironmentValue, FileBody, FileSource, Folder, Item, Request,
-    RequestItem, RequestSpec, Variable,
+    Auth, Body, Collection, Environment, EnvironmentValue, FileBody, FileSource, Folder, Item,
+    Request, RequestItem, RequestSpec, Variable,
 };
 use restman_convert::{Target, import_curl, snippet};
-use restman_engine::{CookieJar, Outline, RunOptions, Scope, Variables, outline, step_for};
+use restman_engine::{
+    CookieJar, Outline, RunOptions, Scope, Step, Tokens, Variables, outline, request_token,
+    step_for,
+};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -134,7 +138,15 @@ pub(crate) enum Next {
     CloseTab(u64),
 }
 
+/// Progress of getting an access token.
+pub(crate) enum TokenNews {
+    /// The user has to sign in at this address.
+    SignIn(String),
+    Done(Option<String>),
+}
+
 pub(crate) enum Dialog {
+    Settings(Box<Settings>),
     Import(String),
     Code {
         request: Outline,
@@ -160,6 +172,9 @@ pub(crate) struct RestmanApp {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) error: Option<String>,
     pub(crate) cookies: CookieJar,
+    pub(crate) tokens: Tokens,
+    pub(crate) token_request: Option<Background<TokenNews>>,
+    pub(crate) settings: Settings,
     pub(crate) drafts: Vec<Draft>,
     pub(crate) sidebar: SidebarView,
     pub(crate) history: History,
@@ -231,6 +246,13 @@ pub(crate) enum Command {
     AskImport,
     Import(String),
     ShowCode,
+    AskSettings,
+    SaveSettings(Box<Settings>),
+    ChooseSettingsFile(SettingsFile),
+    /// Get an OAuth 2.0 access token, signing in with a browser if need be.
+    RequestToken(Box<Auth>),
+    CancelTokenRequest,
+    ForgetToken(Box<Auth>),
     /// Set up a run of a folder, or of everything for the empty path.
     SetUpRun(ItemPath),
     StartRun,
@@ -264,6 +286,9 @@ impl Default for RestmanApp {
             dialog: None,
             error: None,
             cookies: CookieJar::default(),
+            tokens: Tokens::default(),
+            token_request: None,
+            settings: Settings::default(),
             drafts: Vec::new(),
             sidebar: SidebarView::default(),
             history: History::default(),
@@ -312,6 +337,7 @@ impl RestmanApp {
         let workspace = storage.workspace();
         let mut app = Self {
             history: storage.history(),
+            settings: storage.settings(),
             ..Self::default()
         };
         let mut errors = Vec::new();
@@ -769,17 +795,53 @@ impl RestmanApp {
             collection,
             path,
             variables: self.variables(),
-            options: RunOptions {
-                working_dir: self.working_dir(),
-                cookies: self.cookies.clone(),
-                ..RunOptions::default()
-            },
+            options: self.run_options(),
         };
         let ctx = ctx.clone();
         let pending = sender::start(job, self.environment, move || ctx.request_repaint());
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.pending = Some(pending);
             tab.preview = false;
+        }
+    }
+
+    fn run_options(&self) -> RunOptions {
+        RunOptions {
+            client: self.settings.client(),
+            working_dir: self.working_dir(),
+            cookies: self.cookies.clone(),
+            tokens: self.tokens.clone(),
+            ..RunOptions::default()
+        }
+    }
+
+    fn request_token(&mut self, auth: Auth, ctx: &egui::Context) {
+        let (variables, options) = (self.variables(), self.settings.client());
+        let (tokens, ctx) = (self.tokens.clone(), ctx.clone());
+        self.error = None;
+        let wake = move || ctx.request_repaint();
+        self.token_request = Some(Background::start(wake, async move |report| {
+            let browse = |address| report(TokenNews::SignIn(address));
+            let outcome = request_token(&auth, &variables, &options, &tokens, browse).await;
+            report(TokenNews::Done(
+                outcome.err().map(|error| error.to_string()),
+            ));
+        }));
+    }
+
+    fn receive_token(&mut self, ctx: &egui::Context) {
+        while let Some(work) = &self.token_request {
+            match work.poll() {
+                Poll::Nothing => break,
+                Poll::Ready(TokenNews::SignIn(address)) => {
+                    ctx.open_url(egui::OpenUrl::new_tab(address));
+                }
+                Poll::Ready(TokenNews::Done(error)) => {
+                    self.error = error;
+                    self.token_request = None;
+                }
+                Poll::Ended => self.token_request = None,
+            }
         }
     }
 
@@ -910,7 +972,15 @@ impl RestmanApp {
         let Some(step) = step_for(&collection, item) else {
             return;
         };
-        match outline(&step, &self.variables()) {
+        let variables = self.variables();
+        let auth = step
+            .auth
+            .and_then(|auth| self.tokens.fill(auth, &variables));
+        let step = Step {
+            auth: auth.as_ref().or(step.auth),
+            ..step
+        };
+        match outline(&step, &variables) {
             Ok(request) => {
                 let target = Target::Curl;
                 let text = snippet(&request, target);
@@ -927,14 +997,13 @@ impl RestmanApp {
     fn start_run(&mut self, ctx: &egui::Context) {
         let Some(open) = &self.collection else { return };
         let (collection, variables) = (open.content().clone(), self.variables());
-        let (cookies, directory) = (self.cookies.clone(), self.working_dir());
+        let options = self.run_options();
         let ctx = ctx.clone();
         self.runner.start(
             collection,
             variables,
             self.environment,
-            cookies,
-            directory,
+            options,
             move || ctx.request_repaint(),
         );
     }
@@ -1135,6 +1204,29 @@ impl RestmanApp {
             Command::AskImport => self.dialog = Some(Dialog::Import(String::new())),
             Command::Import(text) => self.import(&text),
             Command::ShowCode => self.show_code(),
+            Command::AskSettings => {
+                self.dialog = Some(Dialog::Settings(Box::new(self.settings.clone())));
+            }
+            Command::SaveSettings(settings) => {
+                self.settings = *settings;
+                self.dialog = None;
+                if let Some(storage) = &self.storage
+                    && let Err(error) = storage.save_settings(&self.settings)
+                {
+                    self.error = Some(error);
+                }
+            }
+            Command::ChooseSettingsFile(file) => {
+                if let Some(path) = rfd::FileDialog::new().pick_file()
+                    && let Some(Dialog::Settings(settings)) = &mut self.dialog
+                    && let Some(text) = settings.file_mut(file)
+                {
+                    *text = path.display().to_string();
+                }
+            }
+            Command::RequestToken(auth) => self.request_token(*auth, ctx),
+            Command::CancelTokenRequest => self.token_request = None,
+            Command::ForgetToken(auth) => self.tokens.forget(&auth, &self.variables()),
             Command::SetUpRun(scope) => {
                 if !matches!(self.runner.state, State::Running(_)) {
                     self.runner.scope = scope;
@@ -1245,6 +1337,7 @@ impl RestmanApp {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         self.receive();
         let ctx = ui.ctx().clone();
+        self.receive_token(&ctx);
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             // Close again once unsaved changes are dealt with.
             if !self.dirty_files().is_empty() {

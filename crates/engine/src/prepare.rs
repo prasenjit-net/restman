@@ -1,7 +1,8 @@
 use crate::{
     Step, Variables,
     auth::{Credential, credential},
-    body,
+    aws, body,
+    digest::Digest,
     variables::unresolved,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
@@ -37,6 +38,8 @@ pub enum PrepareError {
     Url { url: String, reason: String },
     #[error("{0} authentication is not supported yet")]
     UnsupportedAuth(String),
+    #[error("code for {0} is not available")]
+    NoCode(&'static str),
     #[error("unknown body type \"{0}\"")]
     UnsupportedBody(String),
     #[error("cannot read {}: {source}", path.display())]
@@ -160,8 +163,24 @@ pub fn prepare(
         set_content_type(&mut prepared, encoded.content_type, step);
         prepared.body = Some(encoded.bytes);
     }
+    sign(&mut prepared, step, variables)?;
     add_default_headers(&mut prepared, step);
     Ok(prepared)
+}
+
+/// Add the credentials that depend on everything else about the request.
+pub(crate) fn sign(
+    prepared: &mut PreparedRequest,
+    step: &Step,
+    variables: &Variables,
+) -> Result<(), PrepareError> {
+    if let Some(digest) = Digest::new(step.auth, variables).filter(Digest::is_complete) {
+        digest.sign(prepared)?;
+    }
+    if let Some(auth) = step.auth.filter(|auth| auth.kind == "awsv4") {
+        aws::sign(prepared, auth, variables, &aws::now());
+    }
+    Ok(())
 }
 
 fn set_content_type(prepared: &mut PreparedRequest, automatic: Option<String>, step: &Step) {
