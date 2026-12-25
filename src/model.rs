@@ -5,6 +5,24 @@ use std::collections::HashSet;
 /// Position of an item: its index at each level of folders.
 pub(crate) type ItemPath = Vec<usize>;
 
+/// An item in one of the open collections; the empty path is the collection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// The collection's id. No collection has the default, 0.
+    pub(crate) collection: u64,
+    pub(crate) path: ItemPath,
+}
+
+impl Place {
+    pub(crate) fn root(collection: u64) -> Self {
+        Self::new(collection, ItemPath::new())
+    }
+
+    pub(crate) fn new(collection: u64, path: ItemPath) -> Self {
+        Self { collection, path }
+    }
+}
+
 pub(crate) struct TreeRow<'a> {
     pub(crate) path: ItemPath,
     pub(crate) name: &'a str,

@@ -1,0 +1,644 @@
+{
+	"info": {
+		"_postman_id": "9bb4b824-6f36-45ad-86d0-4bbfcd7d78bc",
+		"name": "httpbin",
+		"description": "Requests to httpbin, a public test service. Needs internet access; contains no real credentials.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"item": [
+		{
+			"name": "Sending",
+			"item": [
+				{
+					"name": "Query parameters",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the enabled ones', () => pm.expect(body.args).to.eql({ text: 'two words', empty: '' }));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/get?text=two words&empty=",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"get"
+							],
+							"query": [
+								{
+									"key": "text",
+									"value": "two words"
+								},
+								{
+									"key": "empty",
+									"value": ""
+								},
+								{
+									"key": "unused",
+									"value": "1",
+									"disabled": true
+								}
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Headers",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the header', () => pm.expect(body.headers['X-Restman-Test']).to.equal('yes'));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [
+							{
+								"key": "X-Restman-Test",
+								"value": "yes"
+							}
+						],
+						"url": {
+							"raw": "{{httpbin}}/headers",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"headers"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "JSON",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the JSON', () => pm.expect(body.json).to.eql({ list: [1, 2.5, null], text: 'Gdańsk' }));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"list\": [\n    1,\n    2.5,\n    null\n  ],\n  \"text\": \"Gdańsk\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{httpbin}}/post",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"post"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Form",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the fields', () => pm.expect(body.form).to.eql({ name: 'A & B', city: 'Rotterdam' }));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"body": {
+							"mode": "urlencoded",
+							"urlencoded": [
+								{
+									"key": "name",
+									"value": "A & B",
+									"type": "text"
+								},
+								{
+									"key": "city",
+									"value": "Rotterdam",
+									"type": "text"
+								}
+							]
+						},
+						"url": {
+							"raw": "{{httpbin}}/post",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"post"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Multipart",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the fields', () => pm.expect(body.form).to.eql({ first: '1', second: 'two' }));",
+									"pm.test('is multipart', () => pm.expect(body.headers['Content-Type']).to.match(/^multipart\\/form-data; boundary=/));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "POST",
+						"header": [],
+						"body": {
+							"mode": "formdata",
+							"formdata": [
+								{
+									"key": "first",
+									"value": "1",
+									"type": "text"
+								},
+								{
+									"key": "second",
+									"value": "two",
+									"type": "text"
+								}
+							]
+						},
+						"url": {
+							"raw": "{{httpbin}}/post",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"post"
+							]
+						}
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Authentication",
+			"item": [
+				{
+					"name": "Basic",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('is signed in', () => pm.expect(body.authenticated).to.be.true);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/basic-auth/user/pass",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"basic-auth",
+								"user",
+								"pass"
+							]
+						},
+						"auth": {
+							"type": "basic",
+							"basic": [
+								{
+									"key": "username",
+									"value": "user",
+									"type": "string"
+								},
+								{
+									"key": "password",
+									"value": "pass",
+									"type": "string"
+								}
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Basic, wrong password",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 401', () => pm.response.to.have.status(401));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/basic-auth/user/pass",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"basic-auth",
+								"user",
+								"pass"
+							]
+						},
+						"auth": {
+							"type": "basic",
+							"basic": [
+								{
+									"key": "username",
+									"value": "user",
+									"type": "string"
+								},
+								{
+									"key": "password",
+									"value": "wrong",
+									"type": "string"
+								}
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Bearer",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('receives the token', () => pm.expect(body.token).to.equal('example-token'));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/bearer",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"bearer"
+							]
+						},
+						"auth": {
+							"type": "bearer",
+							"bearer": [
+								{
+									"key": "token",
+									"value": "example-token",
+									"type": "string"
+								}
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Digest",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('is signed in', () => pm.expect(body.authenticated).to.be.true);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/digest-auth/auth/user/pass",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"digest-auth",
+								"auth",
+								"user",
+								"pass"
+							]
+						},
+						"auth": {
+							"type": "digest",
+							"digest": [
+								{
+									"key": "username",
+									"value": "user",
+									"type": "string"
+								},
+								{
+									"key": "password",
+									"value": "pass",
+									"type": "string"
+								},
+								{
+									"key": "algorithm",
+									"value": "MD5",
+									"type": "string"
+								}
+							]
+						}
+					},
+					"response": []
+				}
+			]
+		},
+		{
+			"name": "Responses",
+			"item": [
+				{
+					"name": "Redirects",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('ends at the last address', () => pm.expect(body.url).to.match(/\\/get$/));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/redirect/2",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"redirect",
+								"2"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Set a cookie",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('the cookie is sent after the redirect', () => pm.expect(body.cookies.flavor).to.equal('oat'));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/cookies/set?flavor=oat",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"cookies",
+								"set"
+							],
+							"query": [
+								{
+									"key": "flavor",
+									"value": "oat"
+								}
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Cookie is kept",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('the cookie is sent again', () => pm.expect(body.cookies.flavor).to.equal('oat'));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/cookies",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"cookies"
+							]
+						},
+						"description": "Needs Set a cookie to have run first."
+					},
+					"response": []
+				},
+				{
+					"name": "Compressed",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"const body = pm.response.json();",
+									"pm.test('is unpacked', () => pm.expect(body.gzipped).to.be.true);"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/gzip",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"gzip"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Delayed",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"pm.test('takes at least a second', () => pm.expect(pm.response.responseTime).to.be.at.least(1000));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/delay/1",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"delay",
+								"1"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Teapot",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 418', () => pm.response.to.have.status(418));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/status/418",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"status",
+								"418"
+							]
+						}
+					},
+					"response": []
+				},
+				{
+					"name": "Unicode text",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"type": "text/javascript",
+								"exec": [
+									"pm.test('status is 200', () => pm.response.to.have.status(200));",
+									"pm.test('is read as UTF-8', () => pm.expect(pm.response.text()).to.include('STARGΛ̊TE'));"
+								]
+							}
+						}
+					],
+					"request": {
+						"method": "GET",
+						"header": [],
+						"url": {
+							"raw": "{{httpbin}}/encoding/utf8",
+							"host": [
+								"{{httpbin}}"
+							],
+							"path": [
+								"encoding",
+								"utf8"
+							]
+						}
+					},
+					"response": []
+				}
+			]
+		}
+	],
+	"variable": [
+		{
+			"key": "httpbin",
+			"value": "https://httpbin.org"
+		}
+	]
+}

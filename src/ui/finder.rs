@@ -5,7 +5,10 @@ use super::{
     title::{self, Entry},
     widgets,
 };
-use crate::app::{Command, Finder, GLOBALS, RestmanApp, Subject, environment_name};
+use crate::{
+    app::{Command, Finder, GLOBALS, OpenCollection, RestmanApp, Subject, environment_name},
+    model::{Place, item_at, request_paths},
+};
 use eframe::egui::{
     self, Align2, Area, Context, FontId, Id, Key, Modal, Modifiers, ScrollArea, Sense, Stroke,
     TextEdit, Ui, WidgetInfo, pos2, text::LayoutJob, vec2,
@@ -18,7 +21,9 @@ enum Hit<'a> {
     Request {
         item: &'a RequestItem,
         folder: &'a str,
-        path: Vec<usize>,
+        /// Named if there are others.
+        collection: Option<&'a str>,
+        place: Place,
     },
     Command(Entry),
     Environment {
@@ -38,8 +43,8 @@ impl Hit<'_> {
 
     fn command(self) -> Command {
         match self {
-            Self::Request { path, .. } => Command::Show {
-                subject: Subject::Item(path),
+            Self::Request { place, .. } => Command::Show {
+                subject: Subject::Item(place),
                 preview: false,
             },
             Self::Command(entry) => entry.command,
@@ -63,15 +68,20 @@ fn matching(search: &str, text: &str) -> Option<Vec<usize>> {
     letters.peek().is_none().then_some(places)
 }
 
-fn requests<'a>(items: &'a [Item], folder: &'a str, path: &[usize], hits: &mut Vec<Hit<'a>>) {
-    for (index, item) in items.iter().enumerate() {
-        let path = [path, &[index]].concat();
-        match item {
-            Item::Folder(folder) => {
-                requests(&folder.item, item.name(), &path, hits);
-            }
-            Item::Request(item) => hits.push(Hit::Request { item, folder, path }),
-        }
+/// The requests of a collection, each with the name of its folder.
+fn requests<'a>(open: &'a OpenCollection, alone: bool, hits: &mut Vec<Hit<'a>>) {
+    let content = open.content();
+    for path in request_paths(&content.item) {
+        let Some(Item::Request(item)) = item_at(&content.item, &path) else {
+            continue;
+        };
+        let folder = item_at(&content.item, &path[..path.len() - 1]);
+        hits.push(Hit::Request {
+            item,
+            folder: folder.map_or("", Item::name),
+            collection: (!alone || folder.is_none()).then(|| content.name()),
+            place: Place::new(open.id, path),
+        });
     }
 }
 
@@ -82,10 +92,14 @@ fn find<'a>(app: &'a RestmanApp, text: &str) -> Vec<(Hit<'a>, Vec<usize>)> {
     let phrase = only_commands.unwrap_or(text).trim().to_lowercase();
     let search: String = phrase.split_whitespace().collect();
     let mut hits = Vec::new();
-    if only_commands.is_none()
-        && let Some(open) = &app.collection
-    {
-        requests(&open.content().item, open.content().name(), &[], &mut hits);
+    if only_commands.is_none() {
+        // The collection in use comes first.
+        let current = app.current().map(|open| open.id);
+        let mut collections: Vec<_> = app.collections.iter().collect();
+        collections.sort_by_key(|open| Some(open.id) != current);
+        for open in &collections {
+            requests(open, collections.len() == 1, &mut hits);
+        }
     }
     let entries = title::menus(app).into_iter().flat_map(|(_, groups)| groups);
     hits.extend(
@@ -232,10 +246,19 @@ fn row(ui: &mut Ui, hit: &Hit, places: &[usize], selected: bool) -> egui::Respon
     let center = rect.center().y;
     let mut left = rect.left() + 10.0;
     let hint = match hit {
-        Hit::Request { item, folder, .. } => {
+        Hit::Request {
+            item,
+            folder,
+            collection,
+            ..
+        } => {
             widgets::method(ui, pos2(left, center), item.request.method());
             left += 42.0;
-            (*folder).to_owned()
+            match collection {
+                Some(name) if folder.is_empty() => (*name).to_owned(),
+                Some(name) => format!("{folder} · {name}"),
+                None => (*folder).to_owned(),
+            }
         }
         Hit::Command(entry) => {
             icons::paint(

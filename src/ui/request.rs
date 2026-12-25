@@ -10,7 +10,7 @@ use super::{
 use crate::{
     app::{Command, OpenCollection, Section, Subject, Tab, keep_in_collection},
     format::Language,
-    model::{ItemPath, inherited_auth, item_at_mut},
+    model::{Place, inherited_auth, item_at_mut},
     sender::changes,
 };
 use eframe::egui::{
@@ -370,12 +370,13 @@ fn headline<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, headings: &[(T, &
 pub(crate) fn container(
     ui: &mut Ui,
     tab: &mut Tab,
-    path: &ItemPath,
+    place: &Place,
     open: &mut OpenCollection,
     page: &Page,
     commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("container", tab.id));
+    let path = &place.path;
     let variables = page.variables;
     let content = &mut open.file.document.content;
     let (name, auth, events) = match item_at_mut(&mut content.item, path) {
@@ -393,7 +394,7 @@ pub(crate) fn container(
             commands.push(Command::Save);
         }
         if widgets::small_icon(ui, Icon::Run, "Run these requests").clicked() {
-            commands.push(Command::SetUpRun(path.clone()));
+            commands.push(Command::SetUpRun(place.clone()));
         }
     });
     if changed {

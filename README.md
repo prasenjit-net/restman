@@ -20,12 +20,14 @@ make screenshots  # redraw the pictures on this page
 make help      # everything else
 ```
 
-To try it out, open or run the
-[sample collection](tests/collections/sample.postman_collection.json). It sends
-requests to JSONPlaceholder and httpbin, so it needs internet access:
+To try it out, open or run the sample collections. They send requests to
+[JSONPlaceholder](tests/collections/jsonplaceholder.postman_collection.json) and
+[httpbin](tests/collections/httpbin.postman_collection.json), so they need
+internet access:
 
 ```sh
-restman run tests/collections/sample.postman_collection.json
+restman run tests/collections/jsonplaceholder.postman_collection.json
+restman run tests/collections/httpbin.postman_collection.json
 ```
 
 The runner takes Newman's `--ssl-client-cert`, `--ssl-client-key`,
@@ -47,7 +49,9 @@ The light theme, with an environment's values and the console open:
 
 ![The app in its light theme](docs/screenshots/light.png)
 
-- Edits change the open collection; Save writes it back to its file. If another
+- Several collections can be open at once. Each request uses the variables and
+  auth of its own collection. Save or close one from its menu in the sidebar.
+- Edits stay in the app until Save writes them back to the file. If another
   program changed the file meanwhile, you are asked first.
 - Variables set by scripts last until you close the app. They stay out of your
   files unless you choose Keep in the environment or collection editor.
@@ -60,7 +64,7 @@ The light theme, with an environment's values and the console open:
   pane shows the request as cURL, JavaScript or Python while you edit it, with
   variables filled in, including passwords and tokens.
 - Requests outside a collection stay in their tab until you save them, which adds
-  them to the collection.
+  them to a collection. With several open, the line above the address says which.
 - Click the environment at the bottom left to switch. It turns red when its name
   looks like production.
 - Typing `{{` lists the variables you can use, with their values. Enter, Tab or a

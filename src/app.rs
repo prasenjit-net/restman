@@ -2,14 +2,14 @@ use crate::{
     files::{OpenFile, Stored},
     history::History,
     model::{
-        ItemPath, inherited_auth, insert_item, item_at, item_at_mut, move_item, path_after_insert,
-        path_after_move, path_after_remove, remove_item,
+        ItemPath, Place, inherited_auth, insert_item, item_at, item_at_mut, move_item,
+        path_after_insert, path_after_move, path_after_remove, remove_item,
     },
     run::{News, Runner, State, working_dir},
-    sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Pending, Poll},
+    sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Origin, Pending, Poll},
     settings::{Appearance, Settings, SettingsFile, ThemeChoice},
     ui,
-    workspace::{Layout, Storage, Workspace, absolute},
+    workspace::{Layout, Storage, Workspace, absolute, same_file},
 };
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use restman_collection::{
@@ -31,6 +31,7 @@ use std::{
 pub(crate) type SessionValues = BTreeMap<String, Option<serde_json::Value>>;
 
 pub(crate) struct OpenCollection {
+    pub(crate) id: u64,
     pub(crate) file: OpenFile<Collection>,
     pub(crate) session: SessionValues,
     pub(crate) open_folders: HashSet<ItemPath>,
@@ -50,16 +51,30 @@ pub(crate) const GLOBALS: u64 = 0;
 /// What a tab shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Subject {
-    /// A request, a folder, or (as the empty path) the collection.
-    Item(ItemPath),
+    /// A request, a folder or a collection.
+    Item(Place),
     Environment(u64),
     /// A request that is in no collection.
     Draft(u64),
     Runner,
 }
 
+impl Subject {
+    fn file(&self) -> Option<FileId> {
+        match self {
+            Self::Item(place) => Some(FileId::Collection(place.collection)),
+            Self::Environment(id) => Some(FileId::Environment(*id)),
+            Self::Draft(id) => Some(FileId::Draft(*id)),
+            Self::Runner => None,
+        }
+    }
+}
+
 pub(crate) struct Draft {
     pub(crate) id: u64,
+    /// The collection whose settings it uses and that it is saved to. None
+    /// only as long as no collection is open.
+    pub(crate) collection: Option<u64>,
     pub(crate) item: RequestItem,
     /// Whether closing it would lose something.
     pub(crate) changed: bool,
@@ -176,7 +191,7 @@ pub(crate) struct Tab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileId {
-    Collection,
+    Collection(u64),
     Environment(u64),
     Draft(u64),
 }
@@ -185,8 +200,7 @@ pub(crate) enum FileId {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Next {
     Quit,
-    Open(PathBuf),
-    NewCollection,
+    CloseCollection(u64),
     /// The tab with this id.
     CloseTab(u64),
 }
@@ -201,14 +215,18 @@ pub(crate) enum TokenNews {
 pub(crate) enum Dialog {
     Settings(Box<Settings>),
     Import(String),
-    Rename { path: ItemPath, name: String },
-    Delete(ItemPath),
+    Rename { place: Place, name: String },
+    Delete(Place),
     Unsaved(Next),
     ChangedOnDisk(FileId),
 }
 
 pub(crate) struct RestmanApp {
-    pub(crate) collection: Option<OpenCollection>,
+    pub(crate) collections: Vec<OpenCollection>,
+    /// The collection last used, for when the active tab belongs to none.
+    recent: Option<u64>,
+    /// The collection the tree has to scroll to.
+    pub(crate) reveal: Option<u64>,
     pub(crate) environments: Vec<OpenEnvironment>,
     /// The environment in use.
     pub(crate) environment: Option<u64>,
@@ -251,9 +269,10 @@ pub(crate) enum Command {
     ChooseEnvironment,
     NewEnvironment,
     UseEnvironment(Option<u64>),
-    ToggleFolder(ItemPath),
-    /// Fold the whole tree away, or back.
-    FoldCollection,
+    ToggleFolder(Place),
+    /// Fold a whole collection away, or back.
+    FoldCollection(u64),
+    CloseCollection(u64),
     /// Open a tab, or go to it; a preview gives way to the next one.
     Show {
         subject: Subject,
@@ -266,16 +285,18 @@ pub(crate) enum Command {
         to: usize,
     },
     CloseTab(usize),
+    /// To the collection in use, unless a parent is given.
     Add {
-        parent: ItemPath,
+        parent: Option<Place>,
         folder: bool,
     },
-    AskRename(ItemPath),
-    Rename(ItemPath, String),
-    Duplicate(ItemPath),
-    AskDelete(ItemPath),
-    Delete(ItemPath),
+    AskRename(Place),
+    Rename(Place, String),
+    Duplicate(Place),
+    AskDelete(Place),
+    Delete(Place),
     Move {
+        collection: u64,
         from: ItemPath,
         to: ItemPath,
     },
@@ -283,6 +304,8 @@ pub(crate) enum Command {
     Cancel,
     Save,
     SaveAs,
+    /// Save a file whether or not its tab is active.
+    SaveFile(FileId),
     /// Save although the file has changed on disk.
     Overwrite(FileId),
     Reload(FileId),
@@ -327,8 +350,8 @@ pub(crate) enum Command {
     RequestToken(Box<Auth>),
     CancelTokenRequest,
     ForgetToken(Box<Auth>),
-    /// Set up a run of a folder, or of everything for the empty path.
-    SetUpRun(ItemPath),
+    /// Set up a run of a folder or collection.
+    SetUpRun(Place),
     StartRun,
     StopRun,
     ChooseRunData,
@@ -348,7 +371,9 @@ impl Default for RestmanApp {
             .extra
             .insert("_postman_variable_scope".into(), "globals".into());
         Self {
-            collection: None,
+            collections: Vec::new(),
+            recent: None,
+            reveal: None,
             environments: vec![OpenEnvironment {
                 id: GLOBALS,
                 file: OpenFile::new(globals),
@@ -432,9 +457,17 @@ impl RestmanApp {
             let known = open.find(|open| open.file.path.as_ref() == Some(path));
             known.map(|open| open.id)
         });
-        if let Some(path) = collection.or(workspace.collection) {
+        let last = collection.as_deref().map(absolute);
+        let last = last.or(workspace.collection);
+        let mut paths = workspace.collections;
+        paths.extend(last.clone().filter(|last| !paths.contains(last)));
+        for path in paths {
             app.open(path);
             errors.extend(app.error.take());
+        }
+        if let Some(id) = last.and_then(|path| app.collection_of(&path)) {
+            app.recent = Some(id);
+            app.reveal = Some(id);
         }
         if !errors.is_empty() {
             app.error = Some(errors.join("\n"));
@@ -447,12 +480,11 @@ impl RestmanApp {
     fn remember_workspace(&mut self) {
         let Some(storage) = &self.storage else { return };
         let path = |open: &OpenEnvironment| open.file.path.as_deref().map(absolute);
+        let file = |open: &OpenCollection| open.file.path.as_deref().map(absolute);
         let environments = self.environments.iter().filter(|open| open.id != GLOBALS);
         let workspace = Workspace {
-            collection: self
-                .collection
-                .as_ref()
-                .and_then(|open| open.file.path.as_deref().map(absolute)),
+            collections: self.collections.iter().filter_map(file).collect(),
+            collection: self.current().and_then(file),
             environments: environments.filter_map(path).collect(),
             environment: self.environment.and_then(|id| path(self.environment(id)?)),
             globals: path(&self.environments[0]),
@@ -474,24 +506,133 @@ impl RestmanApp {
         }
     }
 
-    /// A file that cannot be opened leaves the current collection in place.
-    pub(crate) fn open(&mut self, path: PathBuf) {
+    /// Open a file next to the others. One that is open already is only gone
+    /// to, and read again if it has changed. Returns whether it is open now.
+    pub(crate) fn open(&mut self, path: PathBuf) -> bool {
+        self.error = None;
+        if let Some(id) = self.collection_of(&path) {
+            let open = self.collection_mut(id);
+            if open.is_some_and(|open| !open.file.dirty && open.file.changed_on_disk()) {
+                self.reload(FileId::Collection(id));
+            }
+            self.go_to_collection(id);
+            return self.error.is_none();
+        }
         match OpenFile::open(path) {
-            Ok(file) => self.show_collection(file),
-            Err(error) => self.error = Some(error.to_string()),
+            Ok(file) => {
+                self.add_collection(file);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
         }
     }
 
-    fn show_collection(&mut self, file: OpenFile<Collection>) {
-        self.collection = Some(OpenCollection {
+    /// Open files the user has picked, and show the last of them.
+    fn open_all(&mut self, paths: Vec<PathBuf>) {
+        let mut errors = Vec::new();
+        let mut opened = None;
+        for path in paths {
+            if self.open(path) {
+                opened = self.recent;
+            }
+            errors.extend(self.error.take());
+        }
+        if !errors.is_empty() {
+            self.error = Some(errors.join("\n"));
+        }
+        if let Some(id) = opened {
+            self.filter.clear();
+            self.sidebar = SidebarView::Collections;
+            self.show_subject(Subject::Item(Place::root(id)), true);
+        }
+    }
+
+    fn add_collection(&mut self, file: OpenFile<Collection>) -> u64 {
+        let id = self.new_id();
+        self.collections.push(OpenCollection {
+            id,
             file,
             session: SessionValues::new(),
             open_folders: HashSet::new(),
             collapsed: false,
         });
-        self.keep_tabs(|subject| !matches!(subject, Subject::Item(_) | Subject::Runner));
-        self.runner = Runner::default();
-        self.error = None;
+        self.go_to_collection(id);
+        id
+    }
+
+    fn go_to_collection(&mut self, id: u64) {
+        if let Some(open) = self.collection_mut(id) {
+            open.collapsed = false;
+            self.recent = Some(id);
+            self.reveal = Some(id);
+        }
+    }
+
+    fn close_collection(&mut self, id: u64) {
+        self.collections.retain(|open| open.id != id);
+        self.forget_items(id);
+        for draft in &mut self.drafts {
+            draft.collection = draft.collection.filter(|collection| *collection != id);
+        }
+        if self.recent == Some(id) {
+            self.recent = self.collections.last().map(|open| open.id);
+        }
+    }
+
+    /// Close what shows items of a collection that is gone or read again.
+    fn forget_items(&mut self, id: u64) {
+        let runs = self.runner.scope.collection == id;
+        self.keep_tabs(|subject| match subject {
+            Subject::Item(place) => place.collection != id,
+            Subject::Runner => !runs,
+            Subject::Environment(_) | Subject::Draft(_) => true,
+        });
+        if runs {
+            self.runner = Runner::default();
+        }
+    }
+
+    pub(crate) fn collection(&self, id: u64) -> Option<&OpenCollection> {
+        self.collections.iter().find(|open| open.id == id)
+    }
+
+    fn collection_mut(&mut self, id: u64) -> Option<&mut OpenCollection> {
+        self.collections.iter_mut().find(|open| open.id == id)
+    }
+
+    /// The open collection from this file.
+    fn collection_of(&self, file: &Path) -> Option<u64> {
+        let mut open = self.collections.iter();
+        let known = open.find(|open| {
+            let path = open.file.path.as_deref();
+            path.is_some_and(|path| same_file(path, file))
+        });
+        known.map(|open| open.id)
+    }
+
+    /// The collection in use: the active tab's, or else the last one used.
+    pub(crate) fn current(&self) -> Option<&OpenCollection> {
+        let own = match self.tab().map(|tab| &tab.subject) {
+            Some(Subject::Item(place)) => Some(place.collection),
+            Some(Subject::Runner) => Some(self.runner.scope.collection),
+            Some(Subject::Draft(id)) => {
+                let draft = self.drafts.iter().find(|draft| draft.id == *id);
+                draft.and_then(|draft| draft.collection)
+            }
+            Some(Subject::Environment(_)) | None => None,
+        };
+        let own = own.and_then(|id| self.collection(id));
+        own.or_else(|| self.collection(self.recent?))
+    }
+
+    fn origin(&self) -> Origin {
+        Origin {
+            collection: self.current().map(|open| open.id),
+            environment: self.environment,
+        }
     }
 
     pub(crate) fn open_environment(&mut self, path: PathBuf) {
@@ -544,11 +685,9 @@ impl RestmanApp {
             Some(overlaid(scope, &open.session))
         };
         let environment = scope(self.environment).unwrap_or_default();
-        let variables = self
-            .collection
-            .as_ref()
-            .map_or(&[][..], |open| &open.content().variable);
-        let collection = self.collection.as_ref().map_or_else(Scope::new, |open| {
+        let current = self.current();
+        let variables = current.map_or(&[][..], |open| &open.content().variable);
+        let collection = current.map_or_else(Scope::new, |open| {
             overlaid(Variables::collection_scope(variables), &open.session)
         });
         let secrets = |id: Option<u64>| {
@@ -588,8 +727,9 @@ impl RestmanApp {
     /// The request a tab shows, if it shows one.
     pub(crate) fn request(&self, subject: &Subject) -> Option<&RequestItem> {
         match subject {
-            Subject::Item(path) => {
-                match item_at(&self.collection.as_ref()?.content().item, path)? {
+            Subject::Item(place) => {
+                let open = self.collection(place.collection)?;
+                match item_at(&open.content().item, &place.path)? {
                     Item::Request(item) => Some(item),
                     Item::Folder(_) => None,
                 }
@@ -607,11 +747,11 @@ impl RestmanApp {
     fn in_context(&self) -> Option<(Collection, ItemPath)> {
         let subject = &self.tab()?.subject;
         let item = self.request(subject)?;
-        let open = self.collection.as_ref();
-        let mut collection =
-            open.map_or_else(|| Collection::new("Drafts"), |open| open.content().clone());
+        let mut collection = self
+            .current()
+            .map_or_else(|| Collection::new("Drafts"), |open| open.content().clone());
         let path = match subject {
-            Subject::Item(path) => path.clone(),
+            Subject::Item(place) => place.path.clone(),
             _ => {
                 let item = Item::Request(Box::new(item.clone()));
                 collection.item.push(item);
@@ -622,40 +762,45 @@ impl RestmanApp {
     }
 
     fn working_dir(&self) -> PathBuf {
-        working_dir(
-            self.collection
-                .as_ref()
-                .and_then(|open| open.file.path.as_deref()),
-        )
+        working_dir(self.current().and_then(|open| open.file.path.as_deref()))
     }
 
     fn open_draft(&mut self, item: RequestItem, changed: bool, preview: bool) {
         let id = self.new_id();
-        self.drafts.push(Draft { id, item, changed });
+        self.drafts.push(Draft {
+            id,
+            collection: self.current().map(|open| open.id),
+            item,
+            changed,
+        });
         self.show_subject(Subject::Draft(id), preview);
     }
 
-    /// Move a draft into the collection, starting one if none is open.
+    /// Move a draft into its collection, starting one if none is open.
     fn adopt(&mut self, id: u64) {
         let Some(index) = self.drafts.iter().position(|draft| draft.id == id) else {
             return;
         };
-        let item = self.drafts.remove(index).item;
-        let open = self.collection.get_or_insert_with(|| OpenCollection {
-            file: OpenFile::new(Collection::new("New collection")),
-            session: SessionValues::new(),
-            open_folders: HashSet::new(),
-            collapsed: false,
+        let draft = self.drafts.remove(index);
+        let known = draft.collection.or(self.recent);
+        let known = known.filter(|id| self.collection(*id).is_some());
+        let collection = known.unwrap_or_else(|| {
+            self.add_collection(OpenFile::new(Collection::new("New collection")))
         });
+        let Some(open) = self.collection_mut(collection) else {
+            return;
+        };
         let items = &mut open.content_mut().item;
-        items.push(Item::Request(Box::new(item)));
-        let path = vec![items.len() - 1];
+        items.push(Item::Request(Box::new(draft.item)));
+        let place = Place::new(collection, vec![items.len() - 1]);
+        let name = open.content().name().to_owned();
         for tab in &mut self.tabs {
             if tab.subject == Subject::Draft(id) {
-                tab.subject = Subject::Item(path.clone());
+                tab.subject = Subject::Item(place.clone());
                 tab.preview = false;
             }
         }
+        self.toast(format!("Added to \u{201c}{name}\u{201d}"));
     }
 
     fn show_subject(&mut self, subject: Subject, preview: bool) {
@@ -664,17 +809,9 @@ impl RestmanApp {
             self.tabs[index].preview &= preview;
             return;
         }
-        let section = match (&subject, &self.collection) {
-            (Subject::Item(path), Some(open)) if !path.is_empty() => {
-                match item_at(&open.content().item, path) {
-                    Some(Item::Folder(_)) => Section::Auth,
-                    Some(Item::Request(item)) => first_section(item),
-                    None => Section::Params,
-                }
-            }
-            (Subject::Draft(_), _) => self
-                .request(&subject)
-                .map_or(Section::Params, first_section),
+        let section = match (&subject, self.request(&subject)) {
+            (_, Some(item)) => first_section(item),
+            (Subject::Item(place), None) if !place.path.is_empty() => Section::Auth,
             _ => Section::Variables,
         };
         let tab = Tab {
@@ -716,48 +853,52 @@ impl RestmanApp {
         }
     }
 
-    /// Follow a change to the tree; None means the item is gone.
-    fn remap(&mut self, new_path: impl Fn(&[usize]) -> Option<ItemPath>) {
+    /// Follow a change to a collection's tree; None means the item is gone.
+    fn remap(&mut self, collection: u64, new_path: impl Fn(&[usize]) -> Option<ItemPath>) {
         for index in (0..self.tabs.len()).rev() {
-            let Subject::Item(path) = &mut self.tabs[index].subject else {
+            let Subject::Item(place) = &mut self.tabs[index].subject else {
                 continue;
             };
             // The collection itself never moves.
-            if path.is_empty() {
+            if place.collection != collection || place.path.is_empty() {
                 continue;
             }
-            match new_path(path) {
-                Some(moved) => *path = moved,
+            match new_path(&place.path) {
+                Some(moved) => place.path = moved,
                 None => self.close_tab(index),
             }
         }
-        if let Some(open) = &mut self.collection {
-            if !self.runner.scope.is_empty() {
-                self.runner.scope = new_path(&self.runner.scope).unwrap_or_default();
+        let scope = &mut self.runner.scope;
+        if scope.collection == collection {
+            if !scope.path.is_empty() {
+                scope.path = new_path(&scope.path).unwrap_or_default();
             }
             let skipped = std::mem::take(&mut self.runner.skipped);
             self.runner.skipped = skipped.iter().filter_map(|path| new_path(path)).collect();
-            open.open_folders = open
-                .open_folders
-                .iter()
-                .filter_map(|path| new_path(path))
-                .collect();
+        }
+        if let Some(open) = self.collection_mut(collection) {
+            let folders = open.open_folders.iter();
+            open.open_folders = folders.filter_map(|path| new_path(path)).collect();
         }
     }
 
     /// Insert an item and open it.
-    fn insert(&mut self, at: ItemPath, item: Item) {
-        let Some(open) = &mut self.collection else {
+    fn insert(&mut self, place: Place, item: Item) {
+        let Some(open) = self.collection_mut(place.collection) else {
             return;
         };
-        if !insert_item(&mut open.content_mut().item, &at, item) {
+        let at = &place.path;
+        if !insert_item(&mut open.content_mut().item, at, item) {
             return;
         }
-        for depth in 1..at.len() {
-            open.open_folders.insert(at[..depth].to_vec());
+        self.remap(place.collection, |path| Some(path_after_insert(path, at)));
+        if let Some(open) = self.collection_mut(place.collection) {
+            open.collapsed = false;
+            for depth in 1..at.len() {
+                open.open_folders.insert(at[..depth].to_vec());
+            }
         }
-        self.remap(|path| Some(path_after_insert(path, &at)));
-        self.show_subject(Subject::Item(at), false);
+        self.show_subject(Subject::Item(place), false);
     }
 
     pub(crate) fn dirty_files(&self) -> Vec<(FileId, String)> {
@@ -767,8 +908,11 @@ impl RestmanApp {
             let name = format!("{name} (not in a collection yet)");
             files.push((FileId::Draft(draft.id), name));
         }
-        if let Some(open) = self.collection.as_ref().filter(|open| open.file.dirty) {
-            files.push((FileId::Collection, open.content().name().to_owned()));
+        for open in self.collections.iter().filter(|open| open.file.dirty) {
+            files.push((
+                FileId::Collection(open.id),
+                open.content().name().to_owned(),
+            ));
         }
         for open in self.environments.iter().filter(|open| open.file.dirty) {
             files.push((FileId::Environment(open.id), environment_name(open)));
@@ -781,8 +925,8 @@ impl RestmanApp {
         let mut files = self.dirty_files();
         match next {
             Next::Quit => {}
-            Next::Open(_) | Next::NewCollection => {
-                files.retain(|(id, _)| *id == FileId::Collection);
+            Next::CloseCollection(collection) => {
+                files.retain(|(id, _)| *id == FileId::Collection(*collection));
             }
             Next::CloseTab(tab) => {
                 let tab = self.tabs.iter().find(|open| open.id == *tab);
@@ -812,15 +956,11 @@ impl RestmanApp {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Next::Open(path) => self.open(path),
+            Next::CloseCollection(id) => self.close_collection(id),
             Next::CloseTab(id) => {
                 if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
                     self.close_tab(index);
                 }
-            }
-            Next::NewCollection => {
-                self.show_collection(OpenFile::new(Collection::new("New collection")));
-                self.show_subject(Subject::Item(ItemPath::new()), false);
             }
         }
     }
@@ -828,7 +968,7 @@ impl RestmanApp {
     /// Returns whether the file is saved now; if not, the user has been told.
     fn save(&mut self, id: FileId, ask_path: bool, overwrite: bool) -> bool {
         let result = match id {
-            FileId::Collection => match &mut self.collection {
+            FileId::Collection(id) => match self.collection_mut(id) {
                 Some(open) => {
                     let name = format!("{}.postman_collection.json", open.content().name());
                     save_file(&mut open.file, &name, ask_path, overwrite)
@@ -851,17 +991,14 @@ impl RestmanApp {
             Saved::Yes => {
                 self.error = None;
                 for tab in &mut self.tabs {
-                    tab.edited &= match tab.subject {
-                        Subject::Environment(other) => id != FileId::Environment(other),
-                        _ => id != FileId::Collection,
-                    };
+                    tab.edited &= tab.subject.file() != Some(id);
                 }
                 let name = match id {
                     FileId::Environment(id) => self.environment(id).map(environment_name),
-                    _ => self
-                        .collection
-                        .as_ref()
+                    FileId::Collection(id) => self
+                        .collection(id)
                         .map(|open| open.content().name().to_owned()),
+                    FileId::Draft(_) => None,
                 };
                 self.toast(format!(
                     "Saved \u{201c}{}\u{201d}",
@@ -883,13 +1020,23 @@ impl RestmanApp {
 
     fn reload(&mut self, id: FileId) {
         match id {
-            FileId::Collection => {
-                let path = self
-                    .collection
-                    .as_ref()
-                    .and_then(|open| open.file.path.clone());
-                if let Some(path) = path {
-                    self.open(path);
+            FileId::Collection(id) => {
+                let Some(open) = self.collection_mut(id) else {
+                    return;
+                };
+                let Some(path) = open.file.path.clone() else {
+                    return;
+                };
+                match OpenFile::open(path) {
+                    Ok(file) => {
+                        open.file = file;
+                        open.session.clear();
+                        open.open_folders.clear();
+                        self.error = None;
+                        // Paths may lead to other items now.
+                        self.forget_items(id);
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
                 }
             }
             FileId::Draft(_) => {}
@@ -917,11 +1064,8 @@ impl RestmanApp {
 
     /// The file the active tab belongs to.
     pub(crate) fn active_file(&self) -> Option<FileId> {
-        match self.tab().map(|tab| &tab.subject) {
-            Some(Subject::Environment(id)) => Some(FileId::Environment(*id)),
-            Some(Subject::Draft(id)) => Some(FileId::Draft(*id)),
-            _ => self.collection.as_ref().map(|_| FileId::Collection),
-        }
+        let own = self.tab().and_then(|tab| tab.subject.file());
+        own.or_else(|| Some(FileId::Collection(self.current()?.id)))
     }
 
     fn send(&mut self, ctx: &egui::Context) {
@@ -935,7 +1079,7 @@ impl RestmanApp {
             options: self.run_options(),
         };
         let ctx = ctx.clone();
-        let pending = sender::start(job, self.environment, move || ctx.request_repaint());
+        let pending = sender::start(job, self.origin(), move || ctx.request_repaint());
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.pending = Some(pending);
             tab.preview = false;
@@ -994,14 +1138,17 @@ impl RestmanApp {
                 continue;
             };
             self.remember_values(
-                pending.environment,
+                pending.origin,
                 &exchange.environment_changes,
                 &exchange.collection_changes,
                 &exchange.global_changes,
             );
             let name = pending.item.name.clone().unwrap_or_default();
             self.log(&name, &exchange);
-            self.history.add(pending.item, &exchange);
+            let collection = pending.origin.collection;
+            let collection = collection.and_then(|id| self.collection(id)?.file.path.as_deref());
+            let collection = collection.map(absolute);
+            self.history.add(pending.item, collection, &exchange);
             self.tabs[index].reply = Some(exchange);
             self.tabs[index].reply_view.reset();
             sent = true;
@@ -1021,8 +1168,8 @@ impl RestmanApp {
                         self.log_lines(&name, &lines);
                     }
                 }
-                News::Changes(environment, changes) => self.remember_values(
-                    environment,
+                News::Changes(origin, changes) => self.remember_values(
+                    origin,
                     &changes.environment,
                     &changes.collection,
                     &changes.globals,
@@ -1033,17 +1180,18 @@ impl RestmanApp {
 
     fn remember_values(
         &mut self,
-        environment: Option<u64>,
+        origin: Origin,
         environment_changes: &Changes,
         collection_changes: &Changes,
         global_changes: &Changes,
     ) {
-        let environment = environment.and_then(|id| self.environment_mut(id));
+        let environment = origin.environment.and_then(|id| self.environment_mut(id));
         if let Some(open) = environment {
             remember(&mut open.session, environment_changes);
         }
         remember(&mut self.environments[0].session, global_changes);
-        if let Some(open) = &mut self.collection {
+        let collection = origin.collection.and_then(|id| self.collection_mut(id));
+        if let Some(open) = collection {
             remember(&mut open.session, collection_changes);
         }
     }
@@ -1079,10 +1227,12 @@ impl RestmanApp {
         }
         // Next to the request being looked at.
         let parent = match self.tab().map(|tab| &tab.subject) {
-            Some(Subject::Item(path)) if !path.is_empty() => path[..path.len() - 1].to_vec(),
-            _ => ItemPath::new(),
+            Some(Subject::Item(Place { collection, path })) if !path.is_empty() => {
+                Some(Place::new(*collection, path[..path.len() - 1].to_vec()))
+            }
+            _ => self.current().map(|open| Place::root(open.id)),
         };
-        if self.collection.is_some() {
+        if let Some(parent) = parent {
             let at = self.end_of(parent);
             self.insert(at, Item::Request(Box::new(imported.item)));
         } else {
@@ -1090,14 +1240,16 @@ impl RestmanApp {
         }
     }
 
-    /// The path a new last item of a folder gets.
-    fn end_of(&self, folder: ItemPath) -> ItemPath {
-        let items = self.collection.as_ref().map(|open| &open.content().item);
-        let count = items.map_or(0, |items| match item_at(items, &folder) {
+    /// Where a new last item of a folder or collection goes.
+    fn end_of(&self, mut folder: Place) -> Place {
+        let open = self.collection(folder.collection);
+        let items = open.map(|open| &open.content().item);
+        let count = items.map_or(0, |items| match item_at(items, &folder.path) {
             Some(Item::Folder(folder)) => folder.item.len(),
             _ => items.len(),
         });
-        [folder, vec![count]].concat()
+        folder.path.push(count);
+        folder
     }
 
     /// Fill in the active request's variables, unless nothing has changed. What
@@ -1115,11 +1267,11 @@ impl RestmanApp {
             RequestSpec::Url(_) => None,
         };
         let path: &[usize] = match &subject {
-            Subject::Item(path) => path,
+            Subject::Item(place) => &place.path,
             _ => &[],
         };
         let auth = own.or_else(|| {
-            let open = self.collection.as_ref()?;
+            let open = self.current()?;
             Some(inherited_auth(open.content(), path)?.1)
         });
         let filled = auth.and_then(|auth| self.tokens.fill(auth, &variables));
@@ -1163,17 +1315,14 @@ impl RestmanApp {
     }
 
     fn start_run(&mut self, ctx: &egui::Context) {
-        let Some(open) = &self.collection else { return };
+        let Some(open) = self.current() else { return };
         let (collection, variables) = (open.content().clone(), self.variables());
         let options = self.run_options();
         let ctx = ctx.clone();
-        self.runner.start(
-            collection,
-            variables,
-            self.environment,
-            options,
-            move || ctx.request_repaint(),
-        );
+        self.runner
+            .start(collection, variables, self.origin(), options, move || {
+                ctx.request_repaint()
+            });
     }
 
     fn export_run(&mut self, junit: bool) {
@@ -1203,11 +1352,15 @@ impl RestmanApp {
     pub(crate) fn apply(&mut self, command: Command, ctx: &egui::Context) {
         match command {
             Command::ChooseCollection => {
-                if let Some(path) = json_dialog("Postman collection").pick_file() {
-                    self.go_on(Next::Open(path), ctx);
+                if let Some(paths) = json_dialog("Postman collection").pick_files() {
+                    self.open_all(paths);
                 }
             }
-            Command::NewCollection => self.go_on(Next::NewCollection, ctx),
+            Command::NewCollection => {
+                let id = self.add_collection(OpenFile::new(Collection::new("New collection")));
+                self.show_subject(Subject::Item(Place::root(id)), false);
+            }
+            Command::CloseCollection(id) => self.go_on(Next::CloseCollection(id), ctx),
             Command::ChooseEnvironment => {
                 if let Some(path) = json_dialog("Postman environment").pick_file() {
                     self.open_environment(path);
@@ -1224,19 +1377,28 @@ impl RestmanApp {
                 self.show_subject(Subject::Environment(id), false);
             }
             Command::UseEnvironment(id) => self.environment = id,
-            Command::ToggleFolder(path) => {
-                if let Some(open) = &mut self.collection
+            Command::ToggleFolder(Place { collection, path }) => {
+                if let Some(open) = self.collection_mut(collection)
                     && !open.open_folders.remove(&path)
                 {
                     open.open_folders.insert(path);
                 }
             }
-            Command::FoldCollection => {
-                if let Some(open) = &mut self.collection {
+            Command::FoldCollection(id) => {
+                if let Some(open) = self.collection_mut(id) {
                     open.collapsed = !open.collapsed;
                 }
             }
-            Command::Show { subject, preview } => self.show_subject(subject, preview),
+            Command::Show { subject, preview } => {
+                // A runner that was not set up for anything takes what is in use.
+                if subject == Subject::Runner
+                    && self.collection(self.runner.scope.collection).is_none()
+                    && let Some(id) = self.current().map(|open| open.id)
+                {
+                    self.runner.scope = Place::root(id);
+                }
+                self.show_subject(subject, preview);
+            }
             Command::Activate(index) => self.active = index,
             Command::MoveTab { from, to } => {
                 if from < self.tabs.len() && to < self.tabs.len() {
@@ -1253,13 +1415,14 @@ impl RestmanApp {
                 }
             }
             Command::Add { parent, folder } => {
-                if self.collection.is_none() {
+                let root = || Some(Place::root(self.current()?.id));
+                let Some(parent) = parent.or_else(root) else {
                     // A quick request needs no collection.
                     if !folder {
                         self.open_draft(new_request(), false, false);
                     }
                     return;
-                }
+                };
                 let item = if folder {
                     Item::Folder(Box::new(Folder {
                         name: Some("New folder".into()),
@@ -1271,14 +1434,14 @@ impl RestmanApp {
                 let at = self.end_of(parent);
                 self.insert(at, item);
             }
-            Command::AskRename(path) => {
-                if let Some(name) = self.item_name(&path) {
-                    self.dialog = Some(Dialog::Rename { path, name });
+            Command::AskRename(place) => {
+                if let Some(name) = self.item_name(&place) {
+                    self.dialog = Some(Dialog::Rename { place, name });
                 }
             }
-            Command::Rename(path, name) => {
+            Command::Rename(Place { collection, path }, name) => {
                 self.dialog = None;
-                if let Some(open) = &mut self.collection {
+                if let Some(open) = self.collection_mut(collection) {
                     let content = open.content_mut();
                     match item_at_mut(&mut content.item, &path) {
                         Some(Item::Folder(folder)) => folder.name = Some(name),
@@ -1287,11 +1450,10 @@ impl RestmanApp {
                     }
                 }
             }
-            Command::Duplicate(path) => {
-                let copy = self
-                    .collection
-                    .as_ref()
-                    .and_then(|open| item_at(&open.content().item, &path))
+            Command::Duplicate(mut place) => {
+                let open = self.collection(place.collection);
+                let copy = open
+                    .and_then(|open| item_at(&open.content().item, &place.path))
                     .cloned();
                 if let Some(mut copy) = copy {
                     forget_ids(&mut copy);
@@ -1300,29 +1462,34 @@ impl RestmanApp {
                         Item::Folder(folder) => folder.name = name,
                         Item::Request(request) => request.name = name,
                     }
-                    let mut at = path;
-                    if let Some(index) = at.last_mut() {
+                    if let Some(index) = place.path.last_mut() {
                         *index += 1;
                     }
-                    self.insert(at, copy);
+                    self.insert(place, copy);
                 }
             }
-            Command::AskDelete(path) => self.dialog = Some(Dialog::Delete(path)),
-            Command::Delete(path) => {
+            Command::AskDelete(place) => self.dialog = Some(Dialog::Delete(place)),
+            Command::Delete(Place { collection, path }) => {
                 self.dialog = None;
-                if let Some(open) = &mut self.collection
+                if let Some(open) = self.collection_mut(collection)
                     && remove_item(&mut open.content_mut().item, &path).is_some()
                 {
-                    self.remap(|other| path_after_remove(other, &path));
+                    self.remap(collection, |other| path_after_remove(other, &path));
                 }
             }
-            Command::Move { from, to } => {
-                if let Some(open) = &mut self.collection
+            Command::Move {
+                collection,
+                from,
+                to,
+            } => {
+                if let Some(open) = self.collection_mut(collection)
                     && let Some(target) =
                         move_item(&mut open.file.document.content.item, &from, &to)
                 {
                     open.file.dirty = true;
-                    self.remap(|path| Some(path_after_move(path, &from, &target)));
+                    self.remap(collection, |path| {
+                        Some(path_after_move(path, &from, &target))
+                    });
                 }
             }
             Command::Send if self.tab().is_some_and(|tab| tab.subject == Subject::Runner) => {
@@ -1341,6 +1508,9 @@ impl RestmanApp {
                     self.save(id, matches!(command, Command::SaveAs), false);
                 }
             }
+            Command::SaveFile(id) => {
+                self.save(id, false, false);
+            }
             Command::Overwrite(id) => {
                 self.dialog = None;
                 self.save(id, false, true);
@@ -1351,7 +1521,7 @@ impl RestmanApp {
             }
             Command::SaveAll(next) => {
                 self.dialog = None;
-                // Drafts first: they end up in the collection, to be saved with it.
+                // Drafts first: they end up in collections, to be saved with those.
                 for (id, _) in self.at_risk(&next) {
                     if let FileId::Draft(id) = id {
                         self.adopt(id);
@@ -1377,7 +1547,13 @@ impl RestmanApp {
             }
             Command::OpenHistory { index, preview } => {
                 if let Some(entry) = self.history.entries.get(index) {
-                    self.open_draft(entry.item.clone(), false, preview);
+                    let (item, file) = (entry.item.clone(), entry.collection.clone());
+                    // With the variables it had then, if they are still at hand.
+                    let collection = file.and_then(|file| self.collection_of(&file));
+                    self.open_draft(item, false, preview);
+                    if let (Some(id), Some(draft)) = (collection, self.drafts.last_mut()) {
+                        draft.collection = Some(id);
+                    }
                 }
             }
             Command::ClearHistory => {
@@ -1461,6 +1637,10 @@ impl RestmanApp {
             tabs.iter()
                 .any(|tab| tab.subject == Subject::Draft(draft.id))
         });
+        self.recent = self.current().map(|open| open.id);
+        for draft in &mut self.drafts {
+            draft.collection = draft.collection.or(self.recent);
+        }
         self.remember_workspace();
     }
 
@@ -1488,8 +1668,9 @@ impl RestmanApp {
         }
     }
 
-    fn item_name(&self, path: &[usize]) -> Option<String> {
-        let content = self.collection.as_ref()?.content();
+    fn item_name(&self, place: &Place) -> Option<String> {
+        let content = self.collection(place.collection)?.content();
+        let path = &place.path;
         if path.is_empty() {
             return Some(content.name().to_owned());
         }
@@ -1498,12 +1679,10 @@ impl RestmanApp {
 
     fn set_body_file(&mut self, subject: &Subject, field: Option<usize>, file: String) {
         let item = match subject {
-            Subject::Item(path) => {
-                let items = self
-                    .collection
-                    .as_mut()
-                    .map(|open| &mut open.content_mut().item);
-                match items.and_then(|items| item_at_mut(items, path)) {
+            Subject::Item(place) => {
+                let open = self.collection_mut(place.collection);
+                let items = open.map(|open| &mut open.content_mut().item);
+                match items.and_then(|items| item_at_mut(items, &place.path)) {
                     Some(Item::Request(item)) => item,
                     _ => return,
                 }
@@ -1623,7 +1802,7 @@ impl RestmanApp {
                 Key::S => Some(Command::Save),
                 Key::O => Some(Command::ChooseCollection),
                 Key::N => Some(Command::Add {
-                    parent: ItemPath::new(),
+                    parent: None,
                     folder: false,
                 }),
                 Key::W => Some(Command::CloseTab(self.active)),

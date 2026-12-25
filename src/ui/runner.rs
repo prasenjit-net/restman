@@ -56,7 +56,7 @@ fn setup(ui: &mut Ui, runner: &mut Runner, collection: &Collection, commands: &m
         .filter(|(_, path)| !runner.skipped.contains(path))
         .count();
     ui.horizontal(|ui| {
-        let name = match item_at(&collection.item, &runner.scope) {
+        let name = match item_at(&collection.item, &runner.scope.path) {
             Some(folder) => folder.name(),
             None => collection.name(),
         };
@@ -126,7 +126,7 @@ fn setup(ui: &mut Ui, runner: &mut Runner, collection: &Collection, commands: &m
         .auto_shrink(false)
         .show_rows(ui, theme::row_height(), choices.len(), |ui, range| {
             for (_, path) in &choices[range] {
-                let folders = (runner.scope.len() + 1..path.len())
+                let folders = (runner.scope.path.len() + 1..path.len())
                     .filter_map(|depth| item_at(&collection.item, &path[..depth]))
                     .map(|folder| format!("{} / ", folder.name()))
                     .collect::<String>();

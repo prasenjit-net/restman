@@ -23,7 +23,7 @@ mod wire;
 
 use crate::{
     app::{Command, RestmanApp, Subject, Tab, environment_name},
-    model::{ancestors, item_at, item_at_mut},
+    model::{Place, ancestors, item_at, item_at_mut},
     workspace::Layout as Panes,
 };
 use eframe::egui::{
@@ -215,7 +215,7 @@ fn activity_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
         y += 44.0;
     }
     let running = app.tab().is_some_and(|tab| tab.subject == Subject::Runner);
-    if app.collection.is_some() && button(ui, y, Icon::Run, "Runner", running) {
+    if !app.collections.is_empty() && button(ui, y, Icon::Run, "Runner", running) {
         commands.push(Command::Show {
             subject: Subject::Runner,
             preview: false,
@@ -258,10 +258,13 @@ fn status_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
         response
     };
     let mut left = environment::picker(ui, app, commands);
-    if let Some(open) = &app.collection {
+    if let Some(open) = app.current() {
         let count = open.content().requests().len();
         let noun = if count == 1 { "request" } else { "requests" };
-        let text = format!("{count} {noun}");
+        let mut text = format!("{count} {noun}");
+        if app.collections.len() > 1 {
+            text = format!("{}: {text}", shortened(open.content().name(), 30));
+        }
         let place = match &open.file.path {
             Some(path) => path.display().to_string(),
             None => "Not saved yet".into(),
@@ -270,7 +273,7 @@ fn status_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
         left = response.rect.right();
         if response.on_hover_text(place).clicked() {
             commands.push(Command::Show {
-                subject: Subject::Item(Vec::new()),
+                subject: Subject::Item(Place::root(open.id)),
                 preview: false,
             });
         }
@@ -310,6 +313,13 @@ fn status_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
         {
             commands.push(Command::ShowSidebar(crate::app::SidebarView::History));
         }
+    }
+}
+
+fn shortened(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_owned(),
     }
 }
 
@@ -364,11 +374,11 @@ fn describe(app: &RestmanApp, subject: &Subject) -> (String, String) {
             (item.request.method().to_owned(), name)
         }
         Subject::Runner => (String::new(), "Runner".into()),
-        Subject::Item(path) => {
-            let Some(open) = &app.collection else {
+        Subject::Item(place) => {
+            let Some(open) = app.collection(place.collection) else {
                 return Default::default();
             };
-            match item_at(&open.content().item, path) {
+            match item_at(&open.content().item, &place.path) {
                 Some(item @ Item::Request(request)) => {
                     (request.request.method().to_owned(), item.name().to_owned())
                 }
@@ -409,7 +419,7 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
     }
     let variables = app.variables();
     let RestmanApp {
-        collection,
+        collections,
         environments,
         tabs,
         active,
@@ -424,7 +434,7 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         ..
     } = app;
     let Some(tab) = tabs.get_mut(*active) else {
-        welcome(ui, collection.is_some(), commands);
+        welcome(ui, !collections.is_empty(), commands);
         return;
     };
     let session = Session {
@@ -441,47 +451,59 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         session: &session,
     };
     let mut changed = false;
-    match (tab.subject.clone(), collection) {
-        (Subject::Environment(id), _) => {
+    match tab.subject.clone() {
+        Subject::Environment(id) => {
             if let Some(open) = environments.iter_mut().find(|open| open.id == id) {
                 changed = environment::editor(ui, tab, open, &variables);
                 open.file.dirty |= changed;
             }
         }
-        (Subject::Draft(id), collection) => {
-            page.within = vec!["Drafts".into()];
-            page.inherited = match collection {
-                Some(open) => request::inherited_text(open, &[]),
-                None => "There is no collection to inherit from, so nothing is sent.".into(),
-            };
+        Subject::Draft(id) => {
             if let Some(draft) = drafts.iter_mut().find(|draft| draft.id == id) {
+                let several = collections.len() > 1;
+                let mut open = collections.iter();
+                let open = open.find(|open| Some(open.id) == draft.collection);
+                page.within = vec![match open {
+                    Some(open) if several => format!("Draft for {}", open.content().name()),
+                    _ => "Drafts".into(),
+                }];
+                page.inherited = match open {
+                    Some(open) => request::inherited_text(open, &[]),
+                    None => "There is no collection to inherit from, so nothing is sent.".into(),
+                };
                 changed = request_tab(ui, tab, &mut draft.item, page, commands);
                 draft.changed |= changed;
             }
         }
-        (Subject::Runner, Some(open)) => {
-            runner::show(
-                ui,
-                runner,
-                runner_view,
-                open.content(),
-                layout,
-                cookies,
-                commands,
-            );
+        Subject::Runner => {
+            let mut open = collections.iter();
+            if let Some(open) = open.find(|open| open.id == runner.scope.collection) {
+                runner::show(
+                    ui,
+                    runner,
+                    runner_view,
+                    open.content(),
+                    layout,
+                    cookies,
+                    commands,
+                );
+            }
         }
-        (Subject::Item(path), Some(open)) => {
-            page.within = ancestors(open.content(), &path);
-            page.inherited = request::inherited_text(open, &path);
-            let item = item_at_mut(&mut open.file.document.content.item, &path);
+        Subject::Item(place) => {
+            let mut open = collections.iter_mut();
+            let Some(open) = open.find(|open| open.id == place.collection) else {
+                return;
+            };
+            page.within = ancestors(open.content(), &place.path);
+            page.inherited = request::inherited_text(open, &place.path);
+            let item = item_at_mut(&mut open.file.document.content.item, &place.path);
             changed = if let Some(Item::Request(item)) = item {
                 request_tab(ui, tab, item, page, commands)
             } else {
-                request::container(ui, tab, &path, open, &page, commands)
+                request::container(ui, tab, &place, open, &page, commands)
             };
             open.file.dirty |= changed;
         }
-        (Subject::Item(_) | Subject::Runner, None) => {}
     }
     tab.preview &= !changed;
     tab.edited |= changed;
@@ -552,7 +574,7 @@ fn welcome(ui: &mut Ui, has_collection: bool, commands: &mut Vec<Command>) {
     let new_request = |ui: &mut Ui, commands: &mut Vec<Command>| {
         if ui.button("New request").clicked() {
             commands.push(Command::Add {
-                parent: Vec::new(),
+                parent: None,
                 folder: false,
             });
         }
