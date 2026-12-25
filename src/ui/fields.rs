@@ -7,12 +7,11 @@ use super::{
 };
 use crate::{
     app::{Command, SessionValues},
-    format::Language,
     sender::Changes,
 };
 use eframe::egui::{
-    self, Align2, Checkbox, ComboBox, FontId, Id, Layout, Rect, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    self, Align2, Checkbox, ComboBox, FontId, Id, Layout, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use restman_collection::{
     Auth, Description, EnvironmentValue, FormParam, KeyValue, Variable, display_value,
@@ -319,7 +318,7 @@ impl<'a> Table<'a> {
         };
         let mut layouter = syntax::template_layouter(self.variables, font.clone());
         let id = self.id.with(id);
-        let mut changed = !secret && suggest::before(ui, id, text, self.variables);
+        let mut changed = !secret && suggest::before(ui, id, text, self.variables.into());
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .font(font.clone())
@@ -345,7 +344,15 @@ impl<'a> Table<'a> {
                 .rect_stroke(place, 0.0, ring, StrokeKind::Inside);
         }
         if !secret {
-            suggest::after(ui, id, &response, response.rect, text, self.variables);
+            suggest::after(
+                ui,
+                id,
+                &response,
+                response.changed(),
+                response.rect,
+                text,
+                self.variables.into(),
+            );
         }
         changed |= response.changed();
         changed
@@ -484,7 +491,7 @@ pub(crate) fn labelled(
         let mut layouter = syntax::template_layouter(variables, font.clone());
         // A reference to a variable gives nothing away.
         let hide = secret && !text.starts_with("{{");
-        let mut changed_here = !hide && suggest::before(ui, id, text, variables);
+        let mut changed_here = !hide && suggest::before(ui, id, text, variables.into());
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .font(font)
@@ -498,7 +505,15 @@ pub(crate) fn labelled(
         };
         let response = ui.add(edit).labelled_by(label);
         if !hide {
-            suggest::after(ui, id, &response, response.rect, text, variables);
+            suggest::after(
+                ui,
+                id,
+                &response,
+                response.changed(),
+                response.rect,
+                text,
+                variables.into(),
+            );
         }
         changed_here |= response.changed();
         changed = changed_here;
@@ -798,71 +813,6 @@ fn token(
     ui.add_space(4.0);
     ui.weak("Tokens are kept until you close the app, and never written to your files.");
     ui.add_space(8.0);
-}
-
-/// A code editor with line numbers, filling the rest of the pane.
-pub(crate) fn code(
-    ui: &mut Ui,
-    id: Id,
-    text: &mut String,
-    language: Language,
-    hint: &'static str,
-    suggestions: Option<&Variables>,
-) -> bool {
-    let digits = (text.lines().count().max(1)).to_string().len().max(2);
-    let gutter = 28.0 + 8.0 * digits as f32;
-    let hint = RichText::new(hint).font(theme::mono(syntax::CODE_SIZE));
-    ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            let mut layouter = syntax::code_layouter(language);
-            let edited = suggestions
-                .is_some_and(|variables| suggest::before(ui, id.with("text"), text, variables));
-            let output = TextEdit::multiline(text)
-                .id(id.with("text"))
-                .code_editor()
-                .frame(egui::Frame::new().inner_margin(egui::Margin {
-                    left: gutter as i8,
-                    right: 16,
-                    top: 8,
-                    bottom: 8,
-                }))
-                .min_size(ui.available_size())
-                .desired_width(f32::INFINITY)
-                .hint_text(hint.color(colors().faint))
-                .layouter(&mut layouter)
-                .show(ui);
-            let mut number = 1;
-            let mut starts = true;
-            for row in &output.galley.rows {
-                if starts {
-                    let at = output.galley_pos + vec2(0.0, row.rect().center().y);
-                    if ui.clip_rect().y_range().expand(12.0).contains(at.y) {
-                        ui.painter().text(
-                            pos2(at.x - 12.0, at.y),
-                            Align2::RIGHT_CENTER,
-                            number,
-                            theme::mono(syntax::CODE_SIZE),
-                            colors().faint,
-                        );
-                    }
-                    number += 1;
-                }
-                starts = row.ends_with_newline;
-            }
-            let response = output.response.response.clone();
-            if let Some(variables) = suggestions {
-                let caret = output.cursor_range.map(|range| {
-                    let caret = output.galley.pos_from_cursor(range.primary);
-                    caret.translate(output.galley_pos.to_vec2())
-                });
-                let anchor = caret.unwrap_or(response.rect);
-                suggest::after(ui, id.with("text"), &response, anchor, text, variables);
-            }
-            theme::named(response, "Code").changed() || edited
-        })
-        .inner
 }
 
 /// List what scripts have changed. Returns the values the user wants in the

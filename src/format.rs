@@ -1,4 +1,5 @@
 //! Turns response bodies and source text into something readable.
+use crate::code;
 use serde::de::IgnoredAny;
 use std::{ops::Range, sync::OnceLock};
 
@@ -10,6 +11,8 @@ const MAX_LINE: usize = 2000;
 pub(crate) enum Language {
     Json,
     JavaScript,
+    Xml,
+    GraphQl,
     /// Commands and Python, with `#` for comments.
     Shell,
     #[default]
@@ -269,59 +272,11 @@ fn pieces(line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Indent a JSON object or array. Works on the text itself so that numbers,
-/// escapes and duplicate keys stay exactly as sent.
-pub(crate) fn pretty_json(text: &str) -> Option<String> {
+/// Indent a JSON object or array.
+fn pretty_json(text: &str) -> Option<String> {
     let text = text.trim().trim_start_matches('\u{feff}');
-    if !text.starts_with(['{', '[']) || serde_json::from_str::<IgnoredAny>(text).is_err() {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len() * 2);
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut characters = text.chars().peekable();
-    let new_line = |out: &mut String, depth: usize| {
-        out.push('\n');
-        out.extend(std::iter::repeat_n("  ", depth));
-    };
-    while let Some(character) = characters.next() {
-        if in_string {
-            out.push(character);
-            in_string = escaped || character != '"';
-            escaped = !escaped && character == '\\';
-            continue;
-        }
-        match character {
-            '"' => {
-                in_string = true;
-                out.push('"');
-            }
-            '{' | '[' => {
-                out.push(character);
-                while characters.next_if(|next| next.is_whitespace()).is_some() {}
-                if let Some(end) = characters.next_if(|next| matches!(next, '}' | ']')) {
-                    out.push(end);
-                } else {
-                    depth += 1;
-                    new_line(&mut out, depth);
-                }
-            }
-            '}' | ']' => {
-                depth -= 1;
-                new_line(&mut out, depth);
-                out.push(character);
-            }
-            ',' => {
-                out.push(',');
-                new_line(&mut out, depth);
-            }
-            ':' => out.push_str(": "),
-            space if space.is_whitespace() => {}
-            other => out.push(other),
-        }
-    }
-    Some(out)
+    let valid = text.starts_with(['{', '[']) && serde_json::from_str::<IgnoredAny>(text).is_ok();
+    valid.then(|| code::indent_json(text))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,35 +327,50 @@ const KEYWORDS: [&str; 34] = [
     "yield",
 ];
 
+const GRAPHQL_KEYWORDS: [&str; 8] = [
+    "false",
+    "fragment",
+    "mutation",
+    "null",
+    "on",
+    "query",
+    "subscription",
+    "true",
+];
+
 const SHELL_KEYWORDS: [&str; 8] = [
     "False", "None", "True", "curl", "from", "import", "open", "print",
 ];
 
 /// Split source text into colored pieces that together cover all of it.
 pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token)> {
+    if language == Language::Xml {
+        return code::xml_tokens(text);
+    }
     let mut tokens: Vec<(Range<usize>, Token)> = Vec::new();
     let mut position = 0;
     while let Some(first) = text[position..].chars().next() {
         let rest = &text[position..];
         let script = language == Language::JavaScript;
         let shell = language == Language::Shell;
+        let graphql = language == Language::GraphQl;
         let word = |rest: &str| {
             rest.find(|next: char| !next.is_alphanumeric() && next != '_' && next != '$')
                 .unwrap_or(rest.len())
         };
-        let (length, token) = if let Some(end) = rest
-            .starts_with("{{")
-            .then(|| rest.find("}}"))
-            .flatten()
-            .filter(|&end| !rest[2..end].contains(['{', '}', '\n']))
-        {
-            (end + 2, Token::Reference)
+        let (length, token) = if let Some(length) = code::reference(rest) {
+            (length, Token::Reference)
         } else if language == Language::Plain {
             let next = rest[first.len_utf8()..].find("{{");
             (
                 next.map_or(rest.len(), |at| at + first.len_utf8()),
                 Token::Plain,
             )
+        } else if graphql && rest.starts_with("\"\"\"") {
+            let end = rest[3..].find("\"\"\"").map_or(rest.len(), |at| at + 6);
+            (end, Token::Text)
+        } else if graphql && first == '#' {
+            (rest.find('\n').unwrap_or(rest.len()), Token::Comment)
         } else if first == '"'
             || (script && matches!(first, '\'' | '`'))
             || (shell && first == '\'')
@@ -426,10 +396,11 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
             (rest.find(number).unwrap_or(rest.len()), Token::Number)
         } else if first.is_alphabetic() || matches!(first, '_' | '$') {
             let end = word(rest);
-            let keyword = if shell {
-                SHELL_KEYWORDS.contains(&&rest[..end])
-            } else {
-                KEYWORDS.contains(&&rest[..end])
+            let word = &rest[..end];
+            let keyword = match language {
+                Language::Shell => SHELL_KEYWORDS.contains(&word),
+                Language::GraphQl => GRAPHQL_KEYWORDS.contains(&word),
+                _ => KEYWORDS.contains(&word),
             };
             (
                 end,
@@ -532,6 +503,8 @@ mod tests {
             Language::Json,
             Language::JavaScript,
             Language::Shell,
+            Language::Xml,
+            Language::GraphQl,
             Language::Plain,
         ] {
             for text in [
@@ -541,6 +514,8 @@ mod tests {
                 "{\"k\" : \"v\", \"n\":-1.5}",
                 "\"open",
                 "é\"ü",
+                "<?x?><é a=\"{{b}}&amp;\" c>t {{d}}</é ><!-- <",
+                "query { a(b: \"\"\"c\"\n\"\"\") } # d",
             ] {
                 let tokens = tokens(text, language);
                 let joined: String = tokens
