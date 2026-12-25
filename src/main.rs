@@ -10,6 +10,7 @@ mod platform;
 mod report;
 mod run;
 mod runner;
+mod search;
 mod sender;
 mod settings;
 mod ui;

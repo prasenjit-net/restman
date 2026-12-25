@@ -9,11 +9,14 @@ use super::{
 use crate::{
     app::{BodyMode, Command, ReplySection, ReplyView, Tab},
     format::{BodyText, Grid, Language},
+    search::{LIMIT, Search},
     sender::{Exchange, excerpt},
 };
 use eframe::egui::{
-    self, Align2, Label, Rect, RichText, ScrollArea, Sense, Stroke, TextWrapMode, Ui, WidgetInfo,
-    pos2, vec2,
+    self, Align2, Id, Key, Label, Modifiers, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit,
+    TextWrapMode, Ui, WidgetInfo, pos2,
+    text::{CCursor, CCursorRange},
+    vec2,
 };
 use restman_engine::{CookieJar, Response};
 use std::collections::BTreeSet;
@@ -78,7 +81,7 @@ pub(crate) fn exchange(
     ];
     let remarks = if failed { colors().bad } else { colors().faint };
     // In a narrow pane, the outcome goes below the headings.
-    let wide = ui.available_width() > 700.0;
+    let wide = ui.available_width() > if failed { 900.0 } else { 810.0 };
     widgets::strip(ui, |ui| {
         let section = &mut view.section;
         if wide {
@@ -179,6 +182,17 @@ fn outcome(ui: &mut Ui, view: &mut ReplyView, reply: &Exchange, commands: &mut V
             };
             commands.push(Command::Copy(copy, "Response copied".into()));
         }
+        if !text.binary {
+            let on = view.search.is_some();
+            let hint = format!("Find in response  {}", widgets::shortcut("F"));
+            if widgets::toggle_button(ui, Icon::Search, &hint, on).clicked() {
+                if on {
+                    view.search = None;
+                } else {
+                    commands.push(Command::Find);
+                }
+            }
+        }
         if text.pretty.is_some() {
             widgets::segmented(
                 ui,
@@ -246,6 +260,149 @@ impl Folds {
         let before = self.folds.partition_point(|(at, _)| *at < row);
         row + before.checked_sub(1).map_or(0, |last| self.folds[last].1)
     }
+
+    /// The row of a line that is not hidden.
+    fn row(&self, line: usize) -> usize {
+        let before = self.folds.partition_point(|(at, _)| self.line(*at) < line);
+        line - before.checked_sub(1).map_or(0, |last| self.folds[last].1)
+    }
+}
+
+/// The field to search with, its keys, and how many matches there are.
+fn find_bar(ui: &mut Ui, id: u64, view: &mut ReplyView, text: &BodyText) {
+    let raw = text.pretty.is_none() || view.mode == BodyMode::Raw;
+    let Some(search) = &mut view.search else {
+        return;
+    };
+    let field_id = Id::unique(("find", id));
+    if ui.memory(|memory| memory.has_focus(field_id)) {
+        // Before the field sees them. Shift first: the other would match too.
+        let (back, on) = ui.input_mut(|input| {
+            let back = input.consume_key(Modifiers::SHIFT, Key::Enter);
+            (back, input.consume_key(Modifiers::NONE, Key::Enter))
+        });
+        if back || on {
+            search.step(on);
+        }
+    }
+    let mut close = false;
+    widgets::strip(ui, |ui| {
+        let width = (ui.available_width() - 210.0).clamp(80.0, 340.0);
+        let edit = TextEdit::singleline(&mut search.text)
+            .id(field_id)
+            .margin(egui::Margin::symmetric(8, 4))
+            .desired_width(width)
+            .hint_text(RichText::new("Find in response").color(colors().faint));
+        let field = theme::named(ui.add(edit), "Find in response");
+        if std::mem::take(&mut search.focus) {
+            field.request_focus();
+            if let Some(mut state) = TextEdit::load_state(ui.ctx(), field_id) {
+                let end = CCursor::new(search.text.chars().count());
+                let all = CCursorRange::two(CCursor::new(0), end);
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), field_id);
+            }
+        }
+        close = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Escape));
+        search.update(text, raw);
+        let count = search.matches().len();
+        let more = if count == LIMIT { "+" } else { "" };
+        let summary = match count {
+            0 if search.text.is_empty() => String::new(),
+            0 => "No matches".into(),
+            _ => format!("{} of {count}{more}", search.current + 1),
+        };
+        let color = match count {
+            0 => colors().bad,
+            _ => colors().dim,
+        };
+        ui.add_space(4.0);
+        ui.label(RichText::new(summary).size(12.0).color(color));
+        widgets::rest(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.add_space(6.0);
+            close |= widgets::icon_button(ui, Icon::Cross, "Close the search").clicked();
+            for (icon, name, forward) in [
+                (Icon::Down, "Next match", true),
+                (Icon::Up, "Previous match", false),
+            ] {
+                if widgets::icon_button(ui, icon, name).clicked() {
+                    search.step(forward);
+                }
+            }
+        });
+    });
+    if close {
+        view.search = None;
+    }
+}
+
+/// Unfold what hides the current match, if it is to be shown.
+fn unfold(view: &mut ReplyView, text: &BodyText) {
+    let search = view.search.as_ref().filter(|search| search.reveal);
+    if let Some(found) = search.and_then(Search::current) {
+        view.folded.retain(|fold| {
+            let end = text.nodes.get(*fold).and_then(|node| node.end);
+            found.end.0 <= *fold || end.is_none_or(|end| end < found.start.0)
+        });
+    }
+}
+
+/// A scroll area of lines that shows the current match if it is to be shown.
+/// `left` is where the lines' text starts, `row` finds the row of a line.
+fn lines_area(
+    ui: &Ui,
+    id: Id,
+    view: &mut ReplyView,
+    lines: &[String],
+    left: f32,
+    row: impl Fn(usize) -> usize,
+) -> ScrollArea {
+    let area = ScrollArea::both().id_salt(id).auto_shrink(false);
+    let search = view.search.as_mut();
+    let Some(search) = search.filter(|search| search.reveal) else {
+        return area;
+    };
+    search.reveal = false;
+    let Some(found) = search.current() else {
+        return area;
+    };
+    let known = ui.data(|data| data.get_temp::<(egui::Vec2, egui::Vec2)>(id));
+    let (offset, size) = known.unwrap_or((egui::Vec2::ZERO, ui.available_size()));
+    let line = &lines[found.start.0];
+    let to = if found.end.0 == found.start.0 {
+        found.end.1
+    } else {
+        line.len()
+    };
+    let width = |text: &str| widgets::text_width(ui, text, theme::mono(syntax::CODE_SIZE));
+    let start = left + width(&line[..found.start.1]);
+    let end = start + width(&line[found.start.1..to]);
+    let top = row(found.start.0) as f32 * syntax::LINE_HEIGHT;
+    // Move no further than needed, with something around the match. Its start
+    // matters most if there is no room for all of it.
+    let nearest = |offset: f32, size: f32, start: f32, end: f32, around: f32| {
+        let around = around.min(size * 0.2);
+        offset.max(end + around - size).min(start - around).max(0.0)
+    };
+    let mut x = nearest(offset.x, size.x, start, end, 60.0);
+    if end + 60.0 < size.x {
+        // Everything before it fits as well.
+        x = 0.0;
+    }
+    let (height, around) = (syntax::LINE_HEIGHT, 2.0 * syntax::LINE_HEIGHT);
+    let y = nearest(offset.y, size.y, top, top + height, around);
+    area.scroll_offset(vec2(x, y))
+}
+
+/// Note what a [`lines_area`] shows.
+fn note_shown<R>(ui: &Ui, id: Id, output: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let shown = (output.state.clamped_offset(), output.inner_rect.size());
+    ui.data_mut(|data| data.insert_temp(id, shown));
+}
+
+fn number_width(digits: usize) -> f32 {
+    20.0 + 8.0 * digits.max(3) as f32
 }
 
 const PATH_HEIGHT: f32 = 28.0;
@@ -272,6 +429,11 @@ fn body(
         nothing(ui, &what);
         return;
     }
+    if text.pretty.is_some() && view.mode == BodyMode::Table {
+        // Its cells are cut off, so there is no searching it.
+        view.search = None;
+    }
+    find_bar(ui, id, view, text);
     match (&text.pretty, view.mode) {
         (Some(_), BodyMode::Table) => match text.grid() {
             Some(rows) => grid(ui, id, rows),
@@ -294,25 +456,32 @@ fn body(
             let height = syntax::LINE_HEIGHT;
             ui.add_space(6.0);
             ui.spacing_mut().interact_size.y = height;
-            ScrollArea::both()
-                .id_salt(("raw", id))
-                .auto_shrink(false)
-                .show_rows(ui, height, text.raw.len(), |ui, range| {
-                    for index in range {
-                        widgets::row(ui, height, |ui| {
-                            let line = &text.raw[index];
-                            number(ui, index, digits);
-                            let job = syntax::code(line, Language::Plain);
-                            ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend));
-                        });
-                    }
-                });
+            let area_id = Id::unique(("raw", id));
+            let left = number_width(digits) + ui.spacing().item_spacing.x;
+            let area = lines_area(ui, area_id, view, &text.raw, left, |line| line);
+            let shown = area.show_rows(ui, height, text.raw.len(), |ui, range| {
+                for index in range {
+                    widgets::row(ui, height, |ui| {
+                        let line = &text.raw[index];
+                        number(ui, index, digits);
+                        let job = syntax::marked(line, Language::Plain, &marks(view, index, line));
+                        ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend));
+                    });
+                }
+            });
+            note_shown(ui, area_id, &shown);
         }
     }
 }
 
+/// What the search has found in a line.
+fn marks(view: &ReplyView, index: usize, line: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    let search = view.search.as_ref();
+    search.map_or_else(Vec::new, |search| search.marks(index, line.len()))
+}
+
 fn number(ui: &mut Ui, index: usize, digits: usize) -> Rect {
-    let size = vec2(20.0 + 8.0 * digits.max(3) as f32, syntax::LINE_HEIGHT);
+    let size = vec2(number_width(digits), syntax::LINE_HEIGHT);
     let (place, _) = ui.allocate_exact_size(size, Sense::hover());
     let at = place.right_center() - vec2(6.0, 0.0);
     let font = theme::mono(syntax::CODE_SIZE);
@@ -332,6 +501,7 @@ fn json(
     view: &mut ReplyView,
     commands: &mut Vec<Command>,
 ) {
+    unfold(view, text);
     let folds = Folds::new(text, &view.folded);
     let digits = lines.len().to_string().len();
     let height = syntax::LINE_HEIGHT;
@@ -346,84 +516,86 @@ fn json(
     let mut toggle = None;
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     ui.spacing_mut().interact_size.y = height;
-    ScrollArea::both()
-        .id_salt(("json", id))
-        .auto_shrink(false)
-        .show_rows(ui, height, lines.len() - folds.hidden, |ui, range| {
-            for row in range {
-                let index = folds.line(row);
-                let node = text.nodes[index];
-                let line = &lines[index];
-                let background = ui.painter().add(egui::Shape::Noop);
-                let shown = ui.horizontal(|ui| {
-                    ui.set_height(height);
-                    number(ui, index, digits);
-                    let size = vec2(20.0, height);
-                    let (arrow, _) = ui.allocate_exact_size(size, Sense::hover());
-                    let left = arrow.right();
-                    let folded = view.folded.contains(&index);
-                    if node.end.is_some() {
-                        let place = arrow.expand2(vec2(2.0, 0.0));
-                        let salt = ui.scope_id().with(("fold", index));
-                        let button = ui.interact(place, salt, Sense::click());
-                        button.widget_info(|| {
-                            let action = if folded { "Expand" } else { "Collapse" };
-                            let name = format!("{action} {}", text.path(index));
-                            WidgetInfo::labeled(egui::Role::Button, true, name)
-                        });
-                        let color = if button.hovered() {
-                            colors().accent_text
-                        } else {
-                            colors().faint
-                        };
-                        let at = arrow.center();
-                        widgets::caret(ui, ui.painter(), at, button.id, !folded, color);
-                        if button.clicked() {
-                            toggle = Some(index);
-                        }
+    const ARROW: f32 = 20.0;
+    let area_id = Id::unique(("json", id));
+    let left = number_width(digits) + ARROW;
+    let area = lines_area(ui, area_id, view, lines, left, |line| folds.row(line));
+    let shown = area.show_rows(ui, height, lines.len() - folds.hidden, |ui, range| {
+        for row in range {
+            let index = folds.line(row);
+            let node = text.nodes[index];
+            let line = &lines[index];
+            let background = ui.painter().add(egui::Shape::Noop);
+            let shown = ui.horizontal(|ui| {
+                ui.set_height(height);
+                number(ui, index, digits);
+                let size = vec2(ARROW, height);
+                let (arrow, _) = ui.allocate_exact_size(size, Sense::hover());
+                let left = arrow.right();
+                let folded = view.folded.contains(&index);
+                if node.end.is_some() {
+                    let place = arrow.expand2(vec2(2.0, 0.0));
+                    let salt = ui.scope_id().with(("fold", index));
+                    let button = ui.interact(place, salt, Sense::click());
+                    button.widget_info(|| {
+                        let action = if folded { "Expand" } else { "Collapse" };
+                        let name = format!("{action} {}", text.path(index));
+                        WidgetInfo::labeled(egui::Role::Button, true, name)
+                    });
+                    let color = if button.hovered() {
+                        colors().accent_text
+                    } else {
+                        colors().faint
+                    };
+                    let at = arrow.center();
+                    widgets::caret(ui, ui.painter(), at, button.id, !folded, color);
+                    if button.clicked() {
+                        toggle = Some(index);
                     }
-                    let depth = (line.len() - line.trim_start().len()) / 2;
-                    let guide = Stroke::new(1.0, colors().line);
-                    for level in 0..depth {
-                        let x = left + letter * 2.0 * level as f32 + 1.0;
-                        ui.painter().vline(x, arrow.y_range(), guide);
-                    }
-                    let mut job = syntax::code(line, text.language);
-                    if let (true, Some(end)) = (folded, node.end) {
-                        let mut add = |text: &str, color, background| {
-                            let mut format = egui::TextFormat::simple(font.clone(), color);
-                            format.background = background;
-                            format.line_height = Some(height);
-                            job.append(text, 0.0, format);
-                        };
-                        let what = folded_text(text, index, end, line.ends_with('['));
-                        add(&what, colors().faint, colors().hover);
-                        let close = lines[end].trim_start();
-                        add(close, colors().ink, egui::Color32::TRANSPARENT);
-                    }
-                    ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend))
-                });
-                let place = shown.response.rect;
-                let right = place.right().max(ui.clip_rect().right());
-                let place = place.with_max_x(right);
-                let over = ui.rect_contains_pointer(place);
-                if over {
-                    hovered = Some(index);
                 }
-                if over || marked == Some(node.start) {
-                    let fill = egui::Shape::rect_filled(place, 0.0, colors().hover);
-                    ui.painter().set(background, fill);
+                let depth = (line.len() - line.trim_start().len()) / 2;
+                let guide = Stroke::new(1.0, colors().line);
+                for level in 0..depth {
+                    let x = left + letter * 2.0 * level as f32 + 1.0;
+                    ui.painter().vline(x, arrow.y_range(), guide);
                 }
-                if shown.inner.clicked() {
-                    let path = text.path(index);
-                    let message = format!("Copied {path}");
-                    commands.push(Command::Copy(path, message));
+                let mut job = syntax::marked(line, text.language, &marks(view, index, line));
+                if let (true, Some(end)) = (folded, node.end) {
+                    let mut add = |text: &str, color, background| {
+                        let mut format = egui::TextFormat::simple(font.clone(), color);
+                        format.background = background;
+                        format.line_height = Some(height);
+                        job.append(text, 0.0, format);
+                    };
+                    let what = folded_text(text, index, end, line.ends_with('['));
+                    add(&what, colors().faint, colors().hover);
+                    let close = lines[end].trim_start();
+                    add(close, colors().ink, egui::Color32::TRANSPARENT);
                 }
+                ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend))
+            });
+            let place = shown.response.rect;
+            let right = place.right().max(ui.clip_rect().right());
+            let place = place.with_max_x(right);
+            let over = ui.rect_contains_pointer(place);
+            if over {
+                hovered = Some(index);
             }
-            if ui.rect_contains_pointer(ui.clip_rect()) {
-                view.hovered = hovered;
+            if over || marked == Some(node.start) {
+                let fill = egui::Shape::rect_filled(place, 0.0, colors().hover);
+                ui.painter().set(background, fill);
             }
-        });
+            if shown.inner.clicked() {
+                let path = text.path(index);
+                let message = format!("Copied {path}");
+                commands.push(Command::Copy(path, message));
+            }
+        }
+        if ui.rect_contains_pointer(ui.clip_rect()) {
+            view.hovered = hovered;
+        }
+    });
+    note_shown(ui, area_id, &shown);
     if let Some(line) = toggle
         && !view.folded.remove(&line)
     {
@@ -717,7 +889,14 @@ mod tests {
         let shown = |folded: &[usize]| {
             let folds = Folds::new(&text, &folded.iter().copied().collect());
             let rows = text.nodes.len() - folds.hidden;
-            (0..rows).map(|row| folds.line(row)).collect::<Vec<_>>()
+            let lines: Vec<_> = (0..rows).map(|row| folds.line(row)).collect();
+            assert!(
+                lines
+                    .iter()
+                    .enumerate()
+                    .all(|(row, line)| folds.row(*line) == row)
+            );
+            lines
         };
         assert_eq!(shown(&[]), (0..12).collect::<Vec<_>>());
         assert_eq!(shown(&[1]), [0, 1, 5, 6, 7, 8, 9, 10, 11]);

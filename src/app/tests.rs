@@ -1910,3 +1910,156 @@ fn undoing_follows_what_changed_meanwhile() {
     let names: Vec<_> = content.item.iter().map(Item::name).collect();
     assert_eq!(names, ["A", "A copy", "B", "F"]);
 }
+
+/// Type into the search field, which Cmd+F opens.
+fn search(harness: &mut Harness<'_, RestmanApp>, text: &str) {
+    command(harness, Key::F);
+    type_text(harness, text);
+    harness.run_steps(4);
+}
+
+#[test]
+fn a_reply_can_be_searched() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = showcase(directory.path(), [1440.0, 900.0]);
+    let tab = &mut harness.state_mut().tabs[1];
+    let body = &tab.reply.as_ref().unwrap().body;
+    for path in ["$.data", "$.data[2]"] {
+        let line = (0..body.nodes.len()).find(|line| body.path(*line) == path);
+        tab.reply_view.folded.insert(line.unwrap());
+    }
+    search(&mut harness, "SHP_7k");
+    harness.get_by_label("1 of 4");
+    screenshot(&mut harness, "search");
+    // The first is in the list, but not in the object folded within it.
+    harness.get_by_label("Collapse $.data");
+    let folded =
+        |harness: &Harness<'_, RestmanApp>| harness.state().tabs[1].reply_view.folded.len();
+    assert_eq!(folded(&harness), 1);
+    press(&mut harness, Key::Enter);
+    press(&mut harness, Key::Enter);
+    harness.get_by_label("3 of 4");
+    harness.get_by_label("Collapse $.data[2]");
+    assert_eq!(folded(&harness), 0);
+    press(&mut harness, Key::Enter);
+    press(&mut harness, Key::Enter);
+    harness.get_by_label("1 of 4");
+    harness.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    harness.run_steps(3);
+    harness.get_by_label("4 of 4");
+    click(&mut harness, "Previous match");
+    click(&mut harness, "Next match");
+    click(&mut harness, "Next match");
+    harness.get_by_label("1 of 4");
+
+    // Opened again, what is typed replaces the text.
+    search(&mut harness, "gdańsk");
+    harness.get_by_label("1 of 1");
+    click(&mut harness, "Raw");
+    harness.get_by_label("1 of 1");
+    // Another reply is searched for the same.
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    harness.get_by_label("1 of 1");
+    search(&mut harness, "nowhere");
+    harness.get_by_label("No matches");
+    press(&mut harness, Key::Enter);
+    press(&mut harness, Key::Escape);
+    assert!(harness.query_by_label("No matches").is_none());
+    assert!(harness.state().tabs[1].reply_view.search.is_none());
+
+    // From another section or the table, it goes to the text.
+    click_in_reply(&mut harness, "Headers");
+    search(&mut harness, "total");
+    harness.get_by_label("1 of 1");
+    click(&mut harness, "Table");
+    assert!(harness.state().tabs[1].reply_view.search.is_none());
+    search(&mut harness, "total");
+    harness.get_by_label("1 of 1");
+}
+
+#[test]
+fn matches_are_scrolled_to() {
+    // Hits far down, and far to the right in a line that is broken up.
+    let list: Vec<_> = (0..3000).map(|n| format!("item {n}")).collect();
+    let wide = format!("{}needle{}", "x".repeat(1500), "y".repeat(9000));
+    let body = json!({"list": list, "wide": wide, "last": "needle"}).to_string();
+    let server = Server::start(move |_| {
+        Reply::new("200 OK", body.as_str()).header("Content-Type", "application/json")
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([{"name": "A", "request": "{{base}}/"}]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    choose(&mut harness, "A", "Open");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+
+    let shown = |harness: &Harness<'_, RestmanApp>, text: &str| {
+        use egui_kittest::kittest::NodeT;
+        let label = harness.get_by_label_contains(text);
+        let node = label.accesskit_node();
+        let line = node.label().or_else(|| node.value()).unwrap();
+        let at = line.find(text).unwrap() as f32;
+        let rect = label.rect();
+        let letter = rect.width() / line.chars().count() as f32;
+        egui::pos2(rect.left() + letter * at, rect.center().y)
+    };
+    let pane = |harness: &Harness<'_, RestmanApp>| {
+        let top =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Find in response");
+        let left = top.rect().left();
+        let right = harness.get_by_label("Close the search").rect().right();
+        Rect::from_min_max(
+            egui::pos2(left, top.rect().bottom()),
+            egui::pos2(right, 730.0),
+        )
+    };
+    use egui::Rect;
+    search(&mut harness, "item 2500");
+    screenshot(&mut harness, "search-far");
+    let (at, view) = (shown(&harness, "item 2500"), pane(&harness));
+    assert!(view.contains(at), "{at:?} {view:?}");
+
+    search(&mut harness, "needle");
+    harness.get_by_label("1 of 2");
+    screenshot(&mut harness, "search-wide");
+    let (at, view) = (shown(&harness, "xneedle"), pane(&harness));
+    assert!(view.contains(at), "{at:?} {view:?}");
+    press(&mut harness, Key::Enter);
+    harness.run_steps(3);
+    let (at, view) = (shown(&harness, "needle\""), pane(&harness));
+    assert!(view.contains(at), "{at:?} {view:?}");
+
+    // In the raw text, it is all one line.
+    click(&mut harness, "Raw");
+    harness.run_steps(3);
+    harness.get_by_label("2 of 2");
+    let (at, view) = (shown(&harness, "needle\""), pane(&harness));
+    assert!(view.contains(at), "{at:?} {view:?}");
+
+    command(&mut harness, Key::N);
+    command(&mut harness, Key::F);
+    harness.get_by_label("There is no response to search");
+}
+
+#[test]
+fn results_of_a_run_can_be_searched() {
+    let server = Server::start(|request| Reply::new("200 OK", format!("at {}", request.target)));
+    let directory = tempfile::tempdir().unwrap();
+    let items =
+        json!([{"name": "A", "request": "{{base}}/a"}, {"name": "B", "request": "{{base}}/b/b"}]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    let ctx = harness.ctx.clone();
+    harness.state_mut().apply(Command::SetUpRun(at(&[])), &ctx);
+    harness.run();
+    assert!(!harness.state().can_search());
+    click(&mut harness, "Run 2 requests");
+    run_finished(&mut harness);
+    click_in_reply(&mut harness, "B");
+    search(&mut harness, "/B");
+    harness.get_by_label("1 of 2");
+    click_in_reply(&mut harness, "A");
+    harness.get_by_label("No matches");
+}

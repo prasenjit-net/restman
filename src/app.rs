@@ -7,6 +7,7 @@ use crate::{
         remove_item,
     },
     run::{News, Runner, State, working_dir},
+    search::Search,
     sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Origin, Pending, Poll},
     settings::{Appearance, Settings, SettingsFile, ThemeChoice},
     ui,
@@ -141,6 +142,7 @@ pub(crate) struct ReplyView {
     pub(crate) folded: BTreeSet<usize>,
     /// The line under the pointer.
     pub(crate) hovered: Option<usize>,
+    pub(crate) search: Option<Search>,
 }
 
 impl ReplyView {
@@ -148,6 +150,9 @@ impl ReplyView {
     pub(crate) fn reset(&mut self) {
         self.folded.clear();
         self.hovered = None;
+        if let Some(search) = &mut self.search {
+            search.outdated();
+        }
     }
 }
 
@@ -355,6 +360,8 @@ pub(crate) enum Command {
         field: Option<usize>,
     },
     SaveReply,
+    /// Search the reply being shown.
+    Find,
     ShowSidebar(SidebarView),
     /// Open a copy of the history entry with this index.
     OpenHistory {
@@ -1580,6 +1587,7 @@ impl RestmanApp {
                 }
             }
             Command::SaveReply => self.save_reply(),
+            Command::Find => self.find(),
             Command::ShowSidebar(view) => {
                 self.sidebar = view;
                 self.show_sidebar(true);
@@ -1763,13 +1771,44 @@ impl RestmanApp {
         }
     }
 
-    fn save_reply(&mut self) {
-        let Some(tab) = self.tab() else { return };
-        let reply = if tab.subject == Subject::Runner {
+    /// The reply being shown.
+    fn reply(&self) -> Option<&Exchange> {
+        let tab = self.tab()?;
+        if tab.subject == Subject::Runner {
             self.runner.selected().map(|execution| &execution.exchange)
         } else {
-            tab.reply.as_ref()
+            tab.reply.as_ref().filter(|_| tab.pending.is_none())
+        }
+    }
+
+    pub(crate) fn can_search(&self) -> bool {
+        self.reply().is_some_and(|reply| {
+            !reply.body_dropped && !reply.body.binary && !reply.body.raw.is_empty()
+        })
+    }
+
+    fn find(&mut self) {
+        if !self.can_search() {
+            self.toast("There is no response to search".into());
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
         };
+        let view = if tab.subject == Subject::Runner {
+            &mut self.runner_view
+        } else {
+            &mut tab.reply_view
+        };
+        view.section = ReplySection::Body;
+        if view.mode == BodyMode::Table {
+            view.mode = BodyMode::Pretty;
+        }
+        view.search.get_or_insert_default().focus = true;
+    }
+
+    fn save_reply(&mut self) {
+        let reply = self.reply();
         let response = reply.and_then(|reply| reply.response.as_ref());
         let Some(response) = response else { return };
         let name = response
@@ -1822,6 +1861,7 @@ impl RestmanApp {
             (command, Key::N),
             (command, Key::W),
             (command, Key::Enter),
+            (command, Key::F),
             (command, Key::K),
             (command, Key::P),
             (command, Key::B),
@@ -1846,6 +1886,7 @@ impl RestmanApp {
                 }),
                 Key::W => Some(Command::CloseTab(self.active)),
                 Key::Enter => Some(Command::Send),
+                Key::F => Some(Command::Find),
                 Key::K | Key::P => Some(Command::OpenFinder),
                 Key::B => Some(Command::ToggleSidebar),
                 Key::J => Some(Command::ToggleConsole),

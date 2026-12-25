@@ -76,6 +76,8 @@ The light theme, with an environment's values and the console open:
   stand anywhere.
 - JSON responses can be folded and shown as a table. Hover a line for its path;
   click its text to copy it.
+- Cmd+F finds text in a response, in upper or lower case. Enter and Shift+Enter step
+  through the matches, unfolding what hides them; Esc closes the search.
 - Panes can be hidden and resized, and request and response put side by side. The
   theme, row height and pointer light are under File > Settings.
 - The files you had open are reopened at the next start.
@@ -95,6 +97,7 @@ The light theme, with an environment's values and the console open:
 | --- | --- |
 | Cmd+K, Cmd+P | Search requests and commands |
 | Cmd+Enter | Send |
+| Cmd+F | Find in the response |
 | Cmd+S, Cmd+Shift+S | Save, save as |
 | Cmd+N, Cmd+O | New request, open collection |
 | Cmd+W | Close tab |

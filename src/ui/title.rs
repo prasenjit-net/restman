@@ -120,6 +120,11 @@ pub(crate) fn menus(app: &RestmanApp) -> Vec<(&'static str, Vec<Vec<Entry>>)> {
                     entry("Duplicate", Icon::Copy, on_item(Command::Duplicate)).when(any_item),
                     entry("Copy as code", Icon::Code, Command::CopyCode).when(request),
                 ],
+                vec![
+                    entry("Find in response", Icon::Search, Command::Find)
+                        .key("F")
+                        .when(app.can_search()),
+                ],
                 vec![entry("Delete…", Icon::Trash, on_item(Command::AskDelete)).when(any_item)],
             ],
         ),

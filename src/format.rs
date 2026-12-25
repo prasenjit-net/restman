@@ -25,8 +25,11 @@ pub(crate) struct BodyText {
     pub(crate) language: Language,
     /// As received, in lines. Empty for binary content.
     pub(crate) raw: Vec<String>,
+    /// The lines that go on with the one before, which was too long.
+    pub(crate) raw_joined: Vec<usize>,
     /// Indented, if the format is known.
     pub(crate) pretty: Option<Vec<String>>,
+    pub(crate) pretty_joined: Vec<usize>,
     /// For each line of `pretty`.
     pub(crate) nodes: Vec<Node>,
     grid: OnceLock<Option<Grid>>,
@@ -53,15 +56,20 @@ impl BodyText {
         // Many servers label JSON as plain text.
         let pretty = pretty_json(&text);
         let json = pretty.is_some() || content_type.contains("json");
+        let nodes = pretty.as_deref().map(nodes).unwrap_or_default();
+        let (raw, raw_joined) = lines(&text);
+        let (pretty, pretty_joined) = pretty.map(|text| lines(&text)).unzip();
         Self {
             language: if json {
                 Language::Json
             } else {
                 Language::Plain
             },
-            raw: lines(&text),
-            nodes: pretty.as_deref().map(nodes).unwrap_or_default(),
-            pretty: pretty.map(|text| lines(&text)),
+            raw,
+            raw_joined,
+            nodes,
+            pretty,
+            pretty_joined: pretty_joined.unwrap_or_default(),
             grid: OnceLock::new(),
             binary: false,
         }
@@ -251,8 +259,15 @@ impl Grid {
     }
 }
 
-fn lines(text: &str) -> Vec<String> {
-    text.lines().flat_map(pieces).map(str::to_owned).collect()
+/// The lines of a text, and which of them go on with the one before.
+fn lines(text: &str) -> (Vec<String>, Vec<usize>) {
+    let (mut lines, mut joined) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let first = lines.len();
+        lines.extend(pieces(line).map(str::to_owned));
+        joined.extend(first + 1..lines.len());
+    }
+    (lines, joined)
 }
 
 /// At most `limit` letters of a name.
