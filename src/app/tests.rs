@@ -1028,3 +1028,33 @@ fn tabs_can_be_put_in_another_order() {
     assert_eq!(app.tabs[0].subject, Subject::Item(vec![0, 0]));
     assert_eq!(app.active, 0);
 }
+
+#[test]
+fn typing_braces_suggests_variables() {
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([{"name": "A", "request": "http://h/a"}]);
+    let path = project(directory.path(), "http://h", items);
+    let environment = directory.path().join("dev.json");
+    let values = r#"{"name": "Dev", "values": [
+        {"key": "key", "value": "hunter2", "type": "secret", "enabled": true}]}"#;
+    fs::write(&environment, values).unwrap();
+    let mut harness = opened(&path);
+    harness.state_mut().open_environment(environment);
+    harness.run_steps(3);
+    click(&mut harness, "A");
+    focus_url(&mut harness);
+    harness.key_press(Key::End);
+    harness.event(egui::Event::Text("?x={{".into()));
+    harness.run_steps(3);
+    harness.get_by_label("base");
+    harness.get_by_label("key");
+    assert!(harness.query_by_label_contains("hunter2").is_none());
+    harness.event(egui::Event::Text("ba".into()));
+    harness.run_steps(3);
+    assert!(harness.query_by_label("key").is_none());
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    assert_eq!(item.request.url(), "http://h/a?x={{base}}");
+}

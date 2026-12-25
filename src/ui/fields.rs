@@ -1,7 +1,7 @@
 //! Editors shared by requests, folders, collections and environments. Each
 //! returns whether it changed anything.
 use super::{
-    Session, syntax,
+    Session, suggest, syntax,
     theme::{self, colors},
     widgets,
 };
@@ -319,6 +319,7 @@ impl<'a> Table<'a> {
         };
         let mut layouter = syntax::template_layouter(self.variables, font.clone());
         let id = self.id.with(id);
+        let mut changed = !secret && suggest::before(ui, id, text, self.variables);
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .font(font.clone())
@@ -343,7 +344,11 @@ impl<'a> Table<'a> {
             ui.painter()
                 .rect_stroke(place, 0.0, ring, StrokeKind::Inside);
         }
-        response.changed()
+        if !secret {
+            suggest::after(ui, id, &response, text, self.variables);
+        }
+        changed |= response.changed();
+        changed
     }
 }
 
@@ -479,6 +484,7 @@ pub(crate) fn labelled(
         let mut layouter = syntax::template_layouter(variables, font.clone());
         // A reference to a variable gives nothing away.
         let hide = secret && !text.starts_with("{{");
+        let mut changed_here = !hide && suggest::before(ui, id, text, variables);
         let mut edit = TextEdit::singleline(text)
             .id(id)
             .font(font)
@@ -490,7 +496,12 @@ pub(crate) fn labelled(
         } else {
             edit.layouter(&mut layouter)
         };
-        changed = ui.add(edit).labelled_by(label).changed();
+        let response = ui.add(edit).labelled_by(label);
+        if !hide {
+            suggest::after(ui, id, &response, text, variables);
+        }
+        changed_here |= response.changed();
+        changed = changed_here;
     });
     ui.add_space(8.0);
     changed
@@ -796,6 +807,7 @@ pub(crate) fn code(
     text: &mut String,
     language: Language,
     hint: &'static str,
+    suggestions: Option<&Variables>,
 ) -> bool {
     let digits = (text.lines().count().max(1)).to_string().len().max(2);
     let gutter = 28.0 + 8.0 * digits as f32;
@@ -805,6 +817,8 @@ pub(crate) fn code(
         .auto_shrink(false)
         .show(ui, |ui| {
             let mut layouter = syntax::code_layouter(language);
+            let edited = suggestions
+                .is_some_and(|variables| suggest::before(ui, id.with("text"), text, variables));
             let output = TextEdit::multiline(text)
                 .id(id.with("text"))
                 .code_editor()
@@ -838,7 +852,10 @@ pub(crate) fn code(
                 starts = row.ends_with_newline;
             }
             let response = output.response.response.clone();
-            theme::named(response, "Code").changed()
+            if let Some(variables) = suggestions {
+                suggest::after(ui, id.with("text"), &response, text, variables);
+            }
+            theme::named(response, "Code").changed() || edited
         })
         .inner
 }

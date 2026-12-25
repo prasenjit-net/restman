@@ -543,8 +543,27 @@ impl RestmanApp {
             let scope = Variables::environment_scope(&open.file.document.content);
             Some(overlaid(scope, &open.session))
         };
+        let secrets = |id: Option<u64>| -> Vec<String> {
+            let open = id.and_then(|id| self.environment(id));
+            let values = open.map(|open| &open.file.document.content.values);
+            let secret = values
+                .into_iter()
+                .flatten()
+                .filter(|value| value.is_secret());
+            secret.map(|value| value.key.clone()).collect()
+        };
+        let environment = scope(self.environment).unwrap_or_default();
+        let mut secret: std::collections::BTreeSet<String> =
+            secrets(self.environment).into_iter().collect();
+        // Globals only show through where the environment has no say.
+        secret.extend(
+            secrets(Some(GLOBALS))
+                .into_iter()
+                .filter(|name| !environment.contains_key(name)),
+        );
         Variables {
-            environment: scope(self.environment).unwrap_or_default(),
+            secret,
+            environment,
             environment_name: self
                 .environment
                 .and_then(|id| self.environment(id)?.file.document.content.name.clone()),

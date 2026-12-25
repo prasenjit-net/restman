@@ -18,6 +18,8 @@ pub struct Variables {
     pub environment_name: Option<String>,
     pub collection: Scope,
     pub globals: Scope,
+    /// Names whose values are secret; only for showing, never for sending.
+    pub secret: BTreeSet<String>,
 }
 
 impl Variables {
@@ -133,6 +135,7 @@ mod tests {
             data: scope(&[("a", json!("data")), ("b", json!("data"))]),
             environment: scope(&[("b", json!("env")), ("host", json!("{{sub}}.test"))]),
             environment_name: None,
+            secret: Default::default(),
             collection: scope(&[
                 ("sub", json!("api")),
                 ("n", json!(3)),
