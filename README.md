@@ -20,6 +20,14 @@ make screenshots  # redraw the pictures on this page
 make help      # everything else
 ```
 
+To try it out, open or run the
+[sample collection](tests/collections/sample.postman_collection.json). It sends
+requests to JSONPlaceholder and httpbin, so it needs internet access:
+
+```sh
+restman run tests/collections/sample.postman_collection.json
+```
+
 The runner takes Newman's `--ssl-client-cert`, `--ssl-client-key`,
 `--ssl-client-passphrase`, `--ssl-client-cert-list` and `--ssl-extra-ca-certs`,
 as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
