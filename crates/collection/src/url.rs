@@ -65,16 +65,22 @@ pub enum UrlSegment {
     },
 }
 
+impl UrlSegment {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::Typed { value, .. } => value.as_deref().unwrap_or_default(),
+        }
+    }
+}
+
 impl UrlPath {
     pub fn joined(&self, separator: &str) -> String {
         match self {
             Self::Text(text) => text.clone(),
             Self::Segments(segments) => segments
                 .iter()
-                .map(|segment| match segment {
-                    UrlSegment::Text(text) => text.as_str(),
-                    UrlSegment::Typed { value, .. } => value.as_deref().unwrap_or_default(),
-                })
+                .map(UrlSegment::text)
                 .collect::<Vec<_>>()
                 .join(separator),
         }
@@ -82,50 +88,122 @@ impl UrlPath {
 }
 
 impl Url {
-    /// The URL as typed, with `{{variables}}` unresolved and disabled query
-    /// parameters left out. Built from the parts when there is no `raw`.
+    /// The URL as typed, for display and editing.
     pub fn text(&self) -> String {
-        let parts = match self {
-            Self::Raw(raw) => return raw.clone(),
-            Self::Parts(parts) => parts,
-        };
-        if let Some(raw) = &parts.raw {
-            return raw.clone();
+        match self {
+            Self::Raw(raw) => raw.clone(),
+            Self::Parts(parts) => parts.raw.clone().unwrap_or_else(|| parts.assemble()),
         }
+    }
+
+    /// The URL to send, with `{{variables}}` still unresolved. Like Postman this
+    /// trusts the parts over `raw`, drops disabled parameters and fills in path
+    /// variables.
+    pub fn request_text(&self) -> String {
+        match self {
+            Self::Raw(raw) => raw.clone(),
+            Self::Parts(parts) if parts.host.is_none() => {
+                parts.raw.clone().unwrap_or_else(|| parts.assemble())
+            }
+            Self::Parts(parts) => parts.assemble(),
+        }
+    }
+}
+
+impl UrlParts {
+    fn assemble(&self) -> String {
         let mut url = String::new();
-        if let Some(protocol) = &parts.protocol {
+        if let Some(protocol) = &self.protocol {
             url.push_str(protocol.trim_end_matches("://"));
             url.push_str("://");
         }
-        if let Some(host) = &parts.host {
+        if let Some(host) = &self.host {
             url.push_str(&host.joined("."));
         }
-        if let Some(port) = parts.port.as_deref().filter(|port| !port.is_empty()) {
+        if let Some(port) = self.port.as_deref().filter(|port| !port.is_empty()) {
             url.push(':');
             url.push_str(port);
         }
-        if let Some(path) = &parts.path {
-            let path = path.joined("/");
-            if !path.starts_with('/') {
+        match &self.path {
+            None => {}
+            Some(UrlPath::Text(path)) => {
+                let segments: Vec<_> = path
+                    .trim_start_matches('/')
+                    .split('/')
+                    .map(|segment| self.fill(segment))
+                    .collect();
                 url.push('/');
+                url.push_str(&segments.join("/"));
             }
-            url.push_str(&path);
+            Some(UrlPath::Segments(segments)) => {
+                for segment in segments {
+                    url.push('/');
+                    url.push_str(&self.fill(segment.text()));
+                }
+            }
         }
         let mut separator = '?';
-        for param in parts.query.iter().filter(|param| !param.disabled) {
+        for param in self.query.iter().filter(|param| !param.disabled) {
             url.push(separator);
             separator = '&';
-            url.push_str(param.key());
+            url.push_str(&escape_literal(param.key(), &['&', '#', '=']));
             // `?flag` and `?flag=` are different requests.
             if param.value.is_some() {
                 url.push('=');
-                url.push_str(&param.value_text());
+                url.push_str(&escape_literal(&param.value_text(), &['&', '#']));
             }
         }
-        if let Some(hash) = &parts.hash {
+        if let Some(hash) = &self.hash {
             url.push('#');
             url.push_str(hash);
         }
         url
     }
+
+    /// Replace `:name` or `:name.suffix` by the path variable's value, if set.
+    fn fill(&self, segment: &str) -> String {
+        let Some(rest) = segment.strip_prefix(':') else {
+            return segment.to_owned();
+        };
+        let name = rest.split('.').next().unwrap_or_default();
+        let value = self
+            .variable
+            .iter()
+            .find(|variable| !name.is_empty() && !variable.disabled && variable.name() == name)
+            .map(Variable::value_text)
+            .filter(|value| !value.is_empty());
+        match value {
+            Some(value) => value + &rest[name.len()..],
+            None => segment.to_owned(),
+        }
+    }
+}
+
+/// Percent-encode separators so a parameter stays one parameter. References
+/// like `{{name}}` are left alone; what they expand to is up to the user.
+fn escape_literal(text: &str, separators: &[char]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let reference = rest
+            .starts_with("{{")
+            .then(|| rest.find("}}"))
+            .flatten()
+            .map(|end| end + 2);
+        if let Some(end) = reference {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let mut characters = rest.chars();
+        if let Some(character) = characters.next() {
+            if separators.contains(&character) {
+                out.push_str(&format!("%{:02X}", u32::from(character)));
+            } else {
+                out.push(character);
+            }
+        }
+        rest = characters.as_str();
+    }
+    out
 }

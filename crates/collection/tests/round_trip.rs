@@ -203,3 +203,14 @@ fn clearing_enabled_does_not_bring_back_false() {
     document.content.values[0].enabled = None;
     assert_eq!(document.to_json().unwrap(), r#"{"values":[{"key":"a"}]}"#);
 }
+
+#[test]
+fn separators_inside_a_query_value_are_escaped() {
+    let url: Url = serde_json::from_value(json!({
+        "raw": "stale", "host": ["h"], "path": [],
+        "query": [{"key": "a=b", "value": "1&2=3#{{x&y}}é"}]
+    }))
+    .unwrap();
+    assert_eq!(url.text(), "stale");
+    assert_eq!(url.request_text(), "h?a%3Db=1%262=3%23{{x&y}}é");
+}
