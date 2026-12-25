@@ -86,8 +86,8 @@ fn odd_input_is_reported() {
         CurlError::MissingValue("-H".into())
     );
     assert_eq!(error("curl -s"), CurlError::NoUrl);
-    let Imported { ignored, .. } = import_curl("curl h --proxy p --http2 -o file").unwrap();
-    assert_eq!(ignored, ["--proxy", "--http2"]);
+    let Imported { ignored, .. } = import_curl("curl h --proxy p --http3 -o file").unwrap();
+    assert_eq!(ignored, ["--proxy", "--http3"]);
     let item = request("curl ^\"http://h/?a=1^&b=2^\" ^\n  -H ^\"X: \\^\"q\\^\"^\"");
     assert_eq!(item["request"]["url"]["raw"], json!("http://h/?a=1&b=2"));
     assert_eq!(item["request"]["header"][0]["value"], json!("\"q\""));
@@ -245,4 +245,30 @@ fn suite_of(item: RequestItem) -> Collection {
     let mut collection = Collection::new("c");
     collection.item.push(Item::Request(Box::new(item)));
     collection
+}
+
+#[test]
+fn schemes_beyond_basic_survive_both_ways() {
+    let digest = request("curl --digest -u ada:s http://h.test/");
+    assert_eq!(digest["request"]["auth"]["type"], json!("digest"));
+    let aws =
+        request("curl --aws-sigv4 aws:amz:eu-west-1:s3 -u key:secret --http2 https://h.test/");
+    let auth = &aws["request"]["auth"];
+    assert_eq!(auth["type"], json!("awsv4"));
+    let value = |index: usize| auth["awsv4"][index]["value"].clone();
+    assert_eq!(
+        [value(0), value(1), value(2), value(3)],
+        ["key", "secret", "eu-west-1", "s3"].map(Value::from)
+    );
+    let version = &aws["protocolProfileBehavior"]["protocolVersion"];
+    assert_eq!(*version, json!("auto"));
+
+    let code = |item: Value, target: Target| {
+        let collection = suite(json!([item]));
+        let step = step_for(&collection, collection.requests()[0]).unwrap();
+        snippet(&outline(&step, &Variables::default()).unwrap(), target)
+    };
+    assert!(code(digest.clone(), Target::Curl).contains("--digest"));
+    assert!(code(digest, Target::Python).contains("HTTPDigestAuth(\"ada\", \"s\")"));
+    assert!(code(aws, Target::JavaScript).contains("AWS4-HMAC-SHA256 Credential=key/"));
 }

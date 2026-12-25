@@ -204,7 +204,9 @@ impl Exchange {
 
     pub(crate) fn event(&mut self, event: &Event) {
         match event {
-            Event::Sending { request } => self.request = Some((*request).clone()),
+            Event::Sending { request } | Event::Answering { request } => {
+                self.request = Some((*request).clone())
+            }
             Event::Received { response } => {
                 self.body = BodyText::new(response.header("content-type"), &response.body);
                 self.response = Some((*response).clone());

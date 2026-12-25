@@ -371,7 +371,11 @@ fn details(ui: &mut Ui, reply: &Exchange) {
         };
         ui.label(RichText::new("Request as sent").color(theme::BRIGHT));
         ui.add_space(4.0);
-        table(ui, &[(request.method.clone(), request.url.to_string())]);
+        let mut lines = vec![(request.method.clone(), request.url.to_string())];
+        if let Some(response) = &reply.response {
+            lines.push(("Protocol".into(), response.version.into()));
+        }
+        table(ui, &lines);
         if !request.unresolved.is_empty() {
             let names = request.unresolved.join(", ");
             ui.colored_label(theme::ERROR, format!("Variables without a value: {names}"));

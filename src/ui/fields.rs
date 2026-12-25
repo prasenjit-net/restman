@@ -1,7 +1,11 @@
 //! Editors shared by requests, folders, collections and environments. Each
 //! returns whether it changed anything.
-use super::{syntax, theme};
-use crate::{app::SessionValues, format::Language, sender::Changes};
+use super::{Session, syntax, theme};
+use crate::{
+    app::{Command, SessionValues},
+    format::Language,
+    sender::Changes,
+};
 use eframe::egui::{
     self, Checkbox, Color32, ComboBox, FontId, Id, Layout, RichText, ScrollArea, TextEdit, Ui, vec2,
 };
@@ -413,11 +417,14 @@ pub(crate) fn sections<T: Copy + PartialEq>(
     });
 }
 
-const SCHEMES: [(&str, &str); 4] = [
+const SCHEMES: [(&str, &str); 7] = [
     ("noauth", "No auth"),
     ("basic", "Basic auth"),
     ("bearer", "Bearer token"),
     ("apikey", "API key"),
+    ("oauth2", "OAuth 2.0"),
+    ("digest", "Digest auth"),
+    ("awsv4", "AWS signature"),
 ];
 
 pub(crate) fn scheme_name(kind: &str) -> &str {
@@ -427,15 +434,26 @@ pub(crate) fn scheme_name(kind: &str) -> &str {
         .map_or(kind, |(_, name)| name)
 }
 
-/// `inherited` says what applies when nothing is set here; None if there is
-/// nothing to inherit from.
+pub(crate) struct AuthContext<'a> {
+    /// What applies when nothing is set here; None if there is nothing to
+    /// inherit from.
+    pub(crate) inherited: Option<&'a str>,
+    pub(crate) variables: &'a Variables,
+    pub(crate) session: &'a Session<'a>,
+}
+
 pub(crate) fn auth(
     ui: &mut Ui,
     id: Id,
     auth: &mut Option<Auth>,
-    inherited: Option<&str>,
-    variables: &Variables,
+    context: &AuthContext,
+    commands: &mut Vec<Command>,
 ) -> bool {
+    let AuthContext {
+        inherited,
+        variables,
+        session,
+    } = *context;
     let mut changed = false;
     let nothing = if inherited.is_some() {
         "Inherit from parent"
@@ -494,18 +512,31 @@ pub(crate) fn auth(
         "apikey" => {
             param(ui, "key", "Name", false);
             param(ui, "value", "Value", true);
-            let query = auth.param("in").is_some_and(|place| place == "query");
-            ui.horizontal(|ui| {
-                caption(ui, 110.0, RichText::new("Send in").color(theme::MUTED));
-                for (name, value, selected) in
-                    [("Header", "header", !query), ("Query", "query", query)]
-                {
-                    if ui.radio(selected, name).clicked() && !selected {
-                        auth.set_param("in", value);
-                        changed = true;
-                    }
-                }
-            });
+            let options = [("Header", "header"), ("Query", "query")];
+            changed |= choice(ui, auth, "Send in", "in", &options);
+        }
+        "digest" => {
+            param(ui, "username", "Username", false);
+            param(ui, "password", "Password", true);
+            ui.weak("Sent only when the server asks for it.");
+        }
+        "awsv4" => {
+            param(ui, "accessKey", "Access key", false);
+            param(ui, "secretKey", "Secret key", true);
+            param(ui, "sessionToken", "Session token", true);
+            param(ui, "region", "Region", false);
+            param(ui, "service", "Service", false);
+            let query = auth.param("addAuthDataToQuery").map(display_value);
+            let mut query = query.as_deref() == Some("true");
+            if ui.checkbox(&mut query, "Send in the query").changed() {
+                auth.set_param("addAuthDataToQuery", query);
+                changed = true;
+            }
+        }
+        "oauth2" => {
+            token(ui, auth, variables, session, commands);
+            ui.add_space(8.0);
+            changed |= oauth2(ui, id, auth, variables);
         }
         other => {
             ui.colored_label(
@@ -515,6 +546,153 @@ pub(crate) fn auth(
         }
     }
     changed
+}
+
+/// Pick one of the values of a parameter; the first one is the default.
+fn choice(ui: &mut Ui, auth: &mut Auth, label: &str, key: &str, options: &[(&str, &str)]) -> bool {
+    let current = auth.param(key).map(display_value).unwrap_or_default();
+    let known = options.iter().any(|(_, value)| *value == current);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        caption(ui, 110.0, RichText::new(label).color(theme::MUTED));
+        for (index, (name, value)) in options.iter().enumerate() {
+            let selected = *value == current || (!known && index == 0);
+            if ui.radio(selected, *name).clicked() && !selected {
+                auth.set_param(key, *value);
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+const GRANTS: [(&str, &str); 4] = [
+    ("authorization_code", "Authorization code"),
+    (
+        "authorization_code_with_pkce",
+        "Authorization code with PKCE",
+    ),
+    ("client_credentials", "Client credentials"),
+    ("password_credentials", "Password"),
+];
+
+/// How to get a token, and how to send it.
+fn oauth2(ui: &mut Ui, id: Id, auth: &mut Auth, variables: &Variables) -> bool {
+    let mut changed = false;
+    let grant = auth.param("grant_type").map(display_value);
+    let grant = grant
+        .filter(|grant| !grant.is_empty())
+        .unwrap_or_else(|| GRANTS[0].0.into());
+    ui.horizontal(|ui| {
+        caption(ui, 110.0, RichText::new("Grant type").color(theme::MUTED));
+        let name = GRANTS.iter().find(|(kind, _)| *kind == grant);
+        let combo = ComboBox::from_id_salt(id.with("grant"))
+            .selected_text(name.map_or(grant.as_str(), |(_, name)| name))
+            .width(240.0)
+            .show_ui(ui, |ui| {
+                for (kind, name) in GRANTS {
+                    if ui.selectable_label(kind == grant, name).clicked() && kind != grant {
+                        auth.set_param("grant_type", kind);
+                        changed = true;
+                    }
+                }
+            });
+        theme::named(combo.response, "Grant type");
+    });
+    ui.add_space(4.0);
+    let signs_in = grant.starts_with("authorization_code");
+    let password = grant == "password_credentials";
+    for (key, label, secret, shown) in [
+        ("authUrl", "Sign-in URL", false, signs_in),
+        ("accessTokenUrl", "Token URL", false, true),
+        ("redirect_uri", "Callback URL", false, signs_in),
+        ("clientId", "Client ID", false, true),
+        ("clientSecret", "Client secret", true, true),
+        ("username", "Username", false, password),
+        ("password", "Password", true, password),
+        ("scope", "Scope", false, true),
+        ("accessToken", "Access token", true, true),
+    ] {
+        if !shown {
+            continue;
+        }
+        let mut text = auth.param(key).map(display_value).unwrap_or_default();
+        if labelled(ui, id.with(key), label, &mut text, variables, secret) {
+            auth.set_param(key, text);
+            changed = true;
+        }
+        let hint = match key {
+            "redirect_uri" => {
+                "An address on this computer, such as http://127.0.0.1:8765/callback. \
+                 Leave empty for any free port."
+            }
+            "accessToken" => "Leave empty to use a token requested above.",
+            _ => continue,
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(118.0);
+            ui.weak(hint);
+        });
+        ui.add_space(4.0);
+    }
+    let options = [("Header", "header"), ("Body", "body")];
+    changed |= choice(
+        ui,
+        auth,
+        "Send client in",
+        "client_authentication",
+        &options,
+    );
+    let options = [("Header", "header"), ("Query", "queryParams")];
+    changed |= choice(ui, auth, "Send token in", "addTokenTo", &options);
+    changed
+}
+
+/// The token received for these settings, and getting one.
+fn token(
+    ui: &mut Ui,
+    auth: &Auth,
+    variables: &Variables,
+    session: &Session,
+    commands: &mut Vec<Command>,
+) {
+    let token = session.tokens.get(auth, variables);
+    ui.horizontal(|ui| {
+        if session.requesting_token {
+            ui.add(egui::Spinner::new().size(14.0));
+            ui.label("Getting a token. If a browser opened, sign in there.");
+            if ui.button("Cancel").clicked() {
+                commands.push(Command::CancelTokenRequest);
+            }
+            return;
+        }
+        if ui.button("Get new token").clicked() {
+            commands.push(Command::RequestToken(Box::new(auth.clone())));
+        }
+        let Some(token) = &token else { return };
+        if ui.button("Copy token").clicked() {
+            ui.copy_text(token.access.clone());
+        }
+        if ui.button("Forget token").clicked() {
+            commands.push(Command::ForgetToken(Box::new(auth.clone())));
+        }
+        if token.is_expired() {
+            ui.weak("The token has expired.");
+            return;
+        }
+        let left = token
+            .expires
+            .map(|expires| expires.saturating_duration_since(std::time::Instant::now()));
+        match left.map(|left| left.as_secs() / 60) {
+            None => ui.colored_label(theme::GOOD, "Token received"),
+            Some(0) => ui.colored_label(theme::GOOD, "Token received; expires within a minute"),
+            Some(minutes) => ui.colored_label(
+                theme::GOOD,
+                format!("Token received; expires in {minutes} min"),
+            ),
+        };
+    });
+    ui.weak("Tokens are kept until you close the app, and never written to your files.");
 }
 
 /// A code editor filling the rest of the pane.

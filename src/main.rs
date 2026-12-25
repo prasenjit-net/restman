@@ -10,6 +10,7 @@ mod report;
 mod run;
 mod runner;
 mod sender;
+mod settings;
 mod ui;
 mod workspace;
 

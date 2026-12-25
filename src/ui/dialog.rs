@@ -1,5 +1,5 @@
 //! Questions that must be answered before going on.
-use super::theme;
+use super::{settings, theme};
 use crate::app::{Command, Dialog, RestmanApp};
 use eframe::egui::{
     Align, Context, Frame, Id, Key, Layout, Modal, Response, ScrollArea, TextBuffer, TextEdit, Ui,
@@ -17,7 +17,10 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
     let modal = Modal::new(Id::unique("dialog"))
         .frame(Frame::popup(&ctx.global_style()).inner_margin(16))
         .show(ctx, |ui| {
-            let wide = matches!(dialog, Dialog::Import(_) | Dialog::Code { .. });
+            let wide = matches!(
+                dialog,
+                Dialog::Import(_) | Dialog::Code { .. } | Dialog::Settings(_)
+            );
             ui.set_width(if wide { 640.0 } else { 380.0 });
             ui.spacing_mut().item_spacing.y = 10.0;
             let cancelled = match dialog {
@@ -40,6 +43,15 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         let button = ui.add_enabled(valid, eframe::egui::Button::new("Rename"));
                         if (button.clicked() || entered) && valid {
                             commands.push(Command::Rename(path.clone(), name.trim().to_owned()));
+                        }
+                    })
+                }
+                Dialog::Settings(settings) => {
+                    ui.heading("Settings");
+                    settings::show(ui, settings, commands);
+                    buttons(ui, |ui| {
+                        if ui.button("Save").clicked() {
+                            commands.push(Command::SaveSettings(settings.clone()));
                         }
                     })
                 }

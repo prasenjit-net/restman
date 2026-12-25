@@ -684,3 +684,108 @@ fn a_stopped_run_keeps_its_results() {
     assert!(server.received().len() <= count + 1, "requests went on");
     assert!(harness.state().runner.results().unwrap().finished.is_none());
 }
+
+#[test]
+fn a_token_is_requested_from_the_auth_editor() {
+    let server = Server::start(|request| match request.target.as_str() {
+        "/token" if request.text().contains("scope=no") => {
+            Reply::new("400 Bad Request", r#"{"error": "invalid_scope"}"#)
+        }
+        "/token" => Reply::new("200 OK", r#"{"access_token": "t0k", "expires_in": 3600}"#),
+        _ => Reply::new("200 OK", ""),
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let params = |scope: &str| {
+        json!([{"key": "grant_type", "value": "client_credentials"},
+            {"key": "accessTokenUrl", "value": "{{base}}/token"},
+            {"key": "clientId", "value": "id"}, {"key": "clientSecret", "value": "s"},
+            {"key": "scope", "value": scope}])
+    };
+    let items = json!([
+        {"name": "A", "request": {"url": "{{base}}/a", "auth": {"type": "oauth2", "oauth2": params("yes")}}},
+        {"name": "B", "request": {"url": "{{base}}/b", "auth": {"type": "oauth2", "oauth2": params("no")}}}
+    ]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    let get_token = |harness: &mut Harness<'_, RestmanApp>, name: &str| {
+        click(harness, name);
+        click(harness, "Auth");
+        harness.get_by_label("Get new token").click();
+        harness.run_steps(3);
+        let started = Instant::now();
+        while harness.state().token_request.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(20), "no token");
+            std::thread::sleep(Duration::from_millis(10));
+            harness.step();
+        }
+        harness.run();
+    };
+    get_token(&mut harness, "A");
+    screenshot(&mut harness, "oauth2");
+    harness.get_by_label_contains("Token received; expires in 59 min");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    let received = server.received();
+    assert_eq!(received.len(), 2, "the token is used again");
+    assert_eq!(received[1].header("authorization"), Some("Bearer t0k"));
+    click(&mut harness, "Code");
+    let Some(Dialog::Code { text, .. }) = &harness.state().dialog else {
+        panic!("no code shown")
+    };
+    assert!(text.contains("Bearer t0k"), "{text}");
+    click(&mut harness, "Cancel");
+    click(&mut harness, "Forget token");
+    assert!(harness.query_by_label_contains("Token received").is_none());
+
+    get_token(&mut harness, "B");
+    assert!(
+        harness
+            .state()
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("invalid_scope")
+    );
+    assert!(
+        harness.state().dirty_files().is_empty(),
+        "tokens stay out of files"
+    );
+}
+
+#[test]
+fn settings_apply_to_requests_and_are_kept() {
+    let proxy = Server::start(|_| Reply::new("200 OK", "from proxy"));
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("data");
+    let items = json!([{"name": "A", "request": "http://unknown.invalid/a"}]);
+    let path = project(directory.path(), "", items);
+    let restored = || {
+        window(RestmanApp::restored(
+            Storage::new(data.clone()),
+            Some(path.clone()),
+        ))
+    };
+    let mut harness = restored();
+    let ctx = harness.ctx.clone();
+    harness.state_mut().apply(Command::AskSettings, &ctx);
+    harness.run_steps(3);
+    click(&mut harness, "This one");
+    click(&mut harness, "Add client certificate");
+    harness.run();
+    harness
+        .get_by_role_and_label(egui::accesskit::Role::TextInput, "Address")
+        .click();
+    harness.run_steps(3);
+    harness.event(egui::Event::Text(proxy.url()));
+    harness.run_steps(3);
+    screenshot(&mut harness, "settings");
+    click(&mut harness, "Save");
+    drop(harness);
+
+    let mut harness = restored();
+    assert_eq!(harness.state().settings.certificates.len(), 1);
+    click(&mut harness, "A");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    assert_eq!(proxy.received()[0].target, "http://unknown.invalid/a");
+}

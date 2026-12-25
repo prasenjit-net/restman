@@ -81,6 +81,27 @@ pub(crate) struct RunArgs {
     /// Do not verify TLS certificates
     #[arg(short = 'k', long)]
     pub(crate) insecure: bool,
+    /// Client certificate to show to every host, in PEM format
+    #[arg(long, value_name = "FILE")]
+    pub(crate) ssl_client_cert: Option<PathBuf>,
+    /// Private key of the client certificate, if it is in another file
+    #[arg(long, value_name = "FILE", requires = "ssl_client_cert")]
+    pub(crate) ssl_client_key: Option<PathBuf>,
+    /// Passphrase of the private key
+    #[arg(long, value_name = "TEXT", requires = "ssl_client_cert")]
+    pub(crate) ssl_client_passphrase: Option<String>,
+    /// JSON file saying which client certificate to show to which hosts
+    #[arg(long, value_name = "FILE")]
+    pub(crate) ssl_client_cert_list: Option<PathBuf>,
+    /// PEM file with more certificate authorities to trust
+    #[arg(long, value_name = "FILE")]
+    pub(crate) ssl_extra_ca_certs: Option<PathBuf>,
+    /// Proxy for all requests [default: HTTP_PROXY and HTTPS_PROXY]
+    #[arg(long, value_name = "URL")]
+    pub(crate) proxy: Option<String>,
+    /// HTTP version for requests that do not set one
+    #[arg(long, value_enum, value_name = "VERSION", default_value = "1.1")]
+    pub(crate) http_version: Version,
     /// Return redirect responses instead of following them
     #[arg(long)]
     pub(crate) ignore_redirects: bool,
@@ -90,6 +111,17 @@ pub(crate) struct RunArgs {
     /// Also print response bodies
     #[arg(long)]
     pub(crate) verbose: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Version {
+    #[value(name = "1.1")]
+    Http1,
+    /// HTTP/2 where the server offers it
+    Auto,
+    /// HTTP/2 only
+    #[value(name = "2")]
+    Http2,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

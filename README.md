@@ -17,6 +17,11 @@ make bundle    # target/Restman.app (macOS)
 make help      # everything else
 ```
 
+The runner takes Newman's `--ssl-client-cert`, `--ssl-client-key`,
+`--ssl-client-passphrase`, `--ssl-client-cert-list` and `--ssl-extra-ca-certs`,
+as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
+`NO_PROXY` are respected.
+
 ## In the app
 
 - Edits change the open collection; Save writes it back to its file. If another
@@ -37,6 +42,12 @@ make help      # everything else
   credentials typed into them. It is stored unencrypted in a file only your user
   account can read: `~/Library/Application Support/Restman` on macOS,
   `%APPDATA%\Restman` on Windows, `~/.local/share/restman` on Linux.
+- OAuth 2.0: Get new token signs in with your browser where needed. The provider
+  has to allow a callback URL on this computer, such as
+  `http://127.0.0.1:8765/callback`; Postman's own `oauth.pstmn.io` cannot be used.
+  Tokens last until you close the app and stay out of your files.
+- File > Settings holds the proxy, client certificates, HTTP version and time
+  limit. They are stored next to the history, also unencrypted.
 - Files named in request bodies are looked up next to the collection file.
 
 | Shortcut (Ctrl on Windows and Linux) | |
@@ -61,10 +72,18 @@ make help      # everything else
 
 ## Differences from Postman
 
-Requests and test results are compared with Newman's. Known gaps: only No Auth,
-Basic, Bearer and API key authentication; HTTP/1.1 only; no proxy or client
-certificates; `/./` and `/../` in paths are collapsed; and only the common
-`{{$random…}}` variables exist.
+Requests and test results are compared with Newman's. Known gaps:
+
+- Authentication: OAuth 1.0, Hawk, NTLM, JWT, ASAP and Akamai EdgeGrid are not
+  supported, nor is the implicit grant of OAuth 2.0.
+- Proxies must be HTTP proxies; the system's proxy settings are not read.
+- Certificates and keys must be PEM files, not PFX.
+- `/./` and `/../` in paths are collapsed, and only the common `{{$random…}}`
+  variables exist.
+
+Newman sends OAuth 2.0 requests without credentials if the collection holds no
+access token. Restman requests one first when the grant type is client
+credentials or password, and renews it when it expires.
 
 Scripts cannot use `crypto.subtle`, `Intl`, `pm.vault`, `pm.require` packages or
 `pm.execution.runRequest`. A script that throws while an asynchronous test is

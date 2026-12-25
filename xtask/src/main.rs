@@ -105,6 +105,13 @@ fn bundle(release: bool, offline: bool) -> Result<(), Box<dyn Error>> {
     )?;
     let plist = fs::read_to_string(root.join("assets/macos/Info.plist"))?;
     fs::write(contents.join("Info.plist"), plist)?;
+    // The linker signs only the executable. Without a signature over the whole
+    // bundle, macOS calls a downloaded copy damaged.
+    let mut sign = Command::new("codesign");
+    sign.args(["--force", "--sign", "-"]).arg(&app);
+    if !sign.status()?.success() {
+        return Err("Signing the app bundle failed.".into());
+    }
     println!("Built {} ({profile})", app.display());
     Ok(())
 }

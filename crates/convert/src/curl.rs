@@ -58,7 +58,8 @@ const SHORT: [(char, &str); 30] = [
 ];
 
 /// Options followed by a value. Unknown ones are assumed to have none.
-const VALUED: [&str; 52] = [
+const VALUED: [&str; 53] = [
+    "aws-sigv4",
     "user-agent",
     "continue-at",
     "dump-header",
@@ -143,6 +144,11 @@ struct Parts {
     form: Vec<FormParam>,
     query: Vec<String>,
     auth: Option<Auth>,
+    user: Option<(String, String)>,
+    digest: bool,
+    /// Region and service.
+    aws: Option<(String, String)>,
+    http: Option<&'static str>,
     upload: Option<String>,
     as_query: bool,
     head: bool,
@@ -247,10 +253,7 @@ impl Parts {
             "cookie" if value.contains('=') => self.header("Cookie", &value),
             "user" => {
                 let (user, password) = value.split_once(':').unwrap_or((&value, ""));
-                let mut auth = Auth::new("basic");
-                auth.set_param("username", user);
-                auth.set_param("password", password);
-                self.auth = Some(auth);
+                self.user = Some((user.to_owned(), password.to_owned()));
             }
             "oauth2-bearer" => {
                 let mut auth = Auth::new("bearer");
@@ -276,6 +279,15 @@ impl Parts {
             "get" => self.as_query = true,
             "head" => self.head = true,
             "insecure" => self.insecure = true,
+            "digest" => self.digest = true,
+            // Such as `aws:amz:eu-west-1:s3`.
+            "aws-sigv4" => {
+                let part = |index| value.split(':').nth(index).unwrap_or_default().to_owned();
+                self.aws = Some((part(2), part(3)));
+            }
+            "http1.1" => self.http = Some("http1"),
+            "http2" => self.http = Some("auto"),
+            "http2-prior-knowledge" => self.http = Some("http2"),
             _ if HARMLESS.contains(&name) => {}
             _ => self.ignored.push(format!("--{name}")),
         }
@@ -308,6 +320,21 @@ impl Parts {
                 }
             }
         }
+        if let Some((user, password)) = self.user.take() {
+            let (kind, names) = match (&self.aws, self.digest) {
+                (Some(_), _) => ("awsv4", ["accessKey", "secretKey"]),
+                (None, true) => ("digest", ["username", "password"]),
+                (None, false) => ("basic", ["username", "password"]),
+            };
+            let mut auth = Auth::new(kind);
+            auth.set_param(names[0], user);
+            auth.set_param(names[1], password);
+            if let Some((region, service)) = self.aws.take() {
+                auth.set_param("region", region);
+                auth.set_param("service", service);
+            }
+            self.auth = Some(auth);
+        }
         let body = self.body();
         let implied = if self.head {
             "HEAD"
@@ -335,6 +362,9 @@ impl Parts {
         let mut behavior = serde_json::Map::new();
         if self.insecure {
             behavior.insert("strictSSL".into(), false.into());
+        }
+        if let Some(version) = self.http {
+            behavior.insert("protocolVersion".into(), version.into());
         }
         if body.is_some() && matches!(method.as_str(), "GET" | "HEAD") {
             behavior.insert("disableBodyPruning".into(), true.into());

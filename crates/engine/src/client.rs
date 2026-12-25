@@ -1,7 +1,8 @@
 use crate::{
-    Behavior, CookieJar, PreparedRequest,
-    connect::{Tls, open},
+    Behavior, ClientCertificate, CookieJar, HttpVersion, PreparedRequest, ProxySettings,
+    connect::{Connection, Tls, open},
     decode::decode,
+    proxy::Proxy,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -11,10 +12,11 @@ use hyper::{
     ext::ReasonPhrase,
     header::{HeaderName, HeaderValue},
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::percent_decode_str;
 use std::{
     io,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -27,6 +29,12 @@ pub struct ClientOptions {
     pub verify_certificates: bool,
     /// Limit for a whole request, redirects and download included.
     pub timeout: Option<Duration>,
+    pub http_version: HttpVersion,
+    pub proxy: ProxySettings,
+    /// The first one meant for a host is shown to it.
+    pub certificates: Vec<ClientCertificate>,
+    /// PEM file with certificate authorities to trust besides the system's.
+    pub extra_roots: Option<PathBuf>,
 }
 
 impl Default for ClientOptions {
@@ -35,6 +43,10 @@ impl Default for ClientOptions {
             follow_redirects: true,
             verify_certificates: true,
             timeout: None,
+            http_version: HttpVersion::default(),
+            proxy: ProxySettings::default(),
+            certificates: Vec::new(),
+            extra_roots: None,
         }
     }
 }
@@ -61,6 +73,8 @@ pub struct Redirect {
 pub struct Response {
     /// Address that answered, after redirects.
     pub url: url::Url,
+    /// Such as `HTTP/1.1`.
+    pub version: &'static str,
     pub status: u16,
     pub reason: String,
     pub headers: Vec<(String, String)>,
@@ -89,6 +103,12 @@ pub enum SendError {
     Connect { address: String, source: io::Error },
     #[error("secure connection to {host} failed: {source}")]
     Tls { host: String, source: io::Error },
+    #[error("the proxy {address} refused: {reason}")]
+    Proxy { address: String, reason: String },
+    #[error("cannot use the certificate {0}")]
+    Certificate(String),
+    #[error("{0} does not offer HTTP/2")]
+    NoHttp2(String),
     #[error("timed out after {} ms", .0.as_millis())]
     Timeout(Duration),
     #[error("stopped after {0} redirects")]
@@ -102,7 +122,7 @@ pub enum SendError {
 }
 
 /// Sends requests and keeps their cookies. Each request uses a connection of
-/// its own, over HTTP/1.1.
+/// its own.
 #[derive(Default)]
 pub struct Client {
     options: ClientOptions,
@@ -181,19 +201,45 @@ impl Client {
         let verify = behavior
             .strict_ssl
             .unwrap_or(self.options.verify_certificates);
-        let outgoing = self.outgoing(request, behavior)?;
+        let mut outgoing = self.outgoing(request, behavior)?;
+        let version = behavior.http_version.unwrap_or(self.options.http_version);
         let mut timings = Timings::default();
-        let stream = open(&request.url, verify, &mut self.tls, &mut timings).await?;
+        let Connection {
+            stream,
+            http2,
+            forwarding,
+        } = open(
+            &request.url,
+            verify,
+            version,
+            &self.options,
+            &mut self.tls,
+            &mut timings,
+        )
+        .await?;
+        if http2 {
+            for_http2(&mut outgoing, &request.url)?;
+        } else if let Some(proxy) = forwarding {
+            for_proxy(&mut outgoing, &request.url, &proxy)?;
+        }
 
         let started = Instant::now();
-        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-            .title_case_headers(true)
-            .handshake(TokioIo::new(stream))
-            .await?;
-        // Drives the socket; ends by itself once the exchange is dropped.
-        let driver = tokio::spawn(connection);
-        let _stop = AbortOnDrop(driver.abort_handle());
-        let response = sender.send_request(outgoing).await?;
+        let stream = TokioIo::new(stream);
+        // The driver moves the data; it is stopped once the exchange is dropped.
+        let (response, _stop) = if http2 {
+            let (mut sender, connection) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), stream).await?;
+            let stop = AbortOnDrop(tokio::spawn(connection).abort_handle());
+            (sender.send_request(outgoing).await?, stop)
+        } else {
+            let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+                .title_case_headers(true)
+                .handshake(stream)
+                .await?;
+            let stop = AbortOnDrop(tokio::spawn(connection).abort_handle());
+            (sender.send_request(outgoing).await?, stop)
+        };
+        let version = if http2 { "HTTP/2" } else { "HTTP/1.1" };
         timings.first_byte = started.elapsed();
 
         let (parts, body) = response.into_parts();
@@ -227,6 +273,7 @@ impl Client {
             .unwrap_or_default();
         Ok(Response {
             url: request.url.clone(),
+            version,
             status: parts.status.as_u16(),
             reason,
             headers,
@@ -306,6 +353,54 @@ impl Client {
         *outgoing.headers_mut() = headers;
         Ok(outgoing)
     }
+}
+
+/// HTTP/2 names the host in the address and has no per-connection headers.
+fn for_http2(outgoing: &mut Request<Full<Bytes>>, url: &url::Url) -> Result<(), SendError> {
+    let headers = outgoing.headers_mut();
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+    let host = headers.remove("host").map(|host| text(&host));
+    let target = format!(
+        "{}://{}{}",
+        url.scheme(),
+        host.unwrap_or_default(),
+        &url[url::Position::BeforePath..url::Position::AfterQuery]
+    );
+    set_target(outgoing, &target)
+}
+
+/// A forwarding proxy wants the whole address.
+fn for_proxy(
+    outgoing: &mut Request<Full<Bytes>>,
+    url: &url::Url,
+    proxy: &Proxy,
+) -> Result<(), SendError> {
+    let target = format!(
+        "{}://{}",
+        url.scheme(),
+        &url[url::Position::BeforeHost..url::Position::AfterQuery]
+    );
+    if let Some(authorization) = &proxy.authorization {
+        let value = authorization.parse().expect("base64 is ASCII");
+        outgoing.headers_mut().insert("proxy-authorization", value);
+    }
+    set_target(outgoing, &target)
+}
+
+fn set_target(outgoing: &mut Request<Full<Bytes>>, target: &str) -> Result<(), SendError> {
+    *outgoing.uri_mut() = target.parse().map_err(|_| SendError::Invalid {
+        what: "URL",
+        value: target.into(),
+    })?;
+    Ok(())
 }
 
 /// Point the request at its next hop, following postman-request's rules.

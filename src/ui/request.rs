@@ -1,6 +1,7 @@
 //! Editors for a request, a folder and the collection.
 use super::{
-    fields::{self, Table},
+    Session,
+    fields::{self, AuthContext, Table},
     syntax, theme,
 };
 use crate::{
@@ -146,6 +147,7 @@ pub(crate) fn sections(
     item: &mut RequestItem,
     inherited: &str,
     variables: &Variables,
+    session: &Session,
     commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("request", tab.id));
@@ -159,8 +161,12 @@ pub(crate) fn sections(
                 RequestSpec::Full(request) => request.auth.clone(),
                 RequestSpec::Url(_) => None,
             };
-            let inherited = Some(inherited);
-            let changed = fields::auth(ui, id.with("auth"), &mut auth, inherited, variables);
+            let context = AuthContext {
+                inherited: Some(inherited),
+                variables,
+                session,
+            };
+            let changed = fields::auth(ui, id.with("auth"), &mut auth, &context, commands);
             if changed {
                 item.request.full_mut().auth = auth;
             }
@@ -212,6 +218,8 @@ pub(crate) fn container(
     path: &ItemPath,
     open: &mut OpenCollection,
     variables: &Variables,
+    shared: &Session,
+    commands: &mut Vec<Command>,
 ) -> bool {
     let id = Id::unique(("container", tab.id));
     let inherited = (!path.is_empty()).then(|| inherited_text(open, path));
@@ -280,7 +288,12 @@ pub(crate) fn container(
             })
         }
         _ => scrolled(ui, |ui| {
-            fields::auth(ui, id.with("auth"), auth, inherited.as_deref(), variables)
+            let context = AuthContext {
+                inherited: inherited.as_deref(),
+                variables,
+                session: shared,
+            };
+            fields::auth(ui, id.with("auth"), auth, &context, commands)
         }),
     };
     changed
