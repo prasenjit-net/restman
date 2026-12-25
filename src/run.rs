@@ -1,8 +1,8 @@
 //! Running a collection from the app.
 use crate::{
-    model::{ItemPath, request_paths},
+    model::{ItemPath, Place, request_paths},
     report::Report,
-    sender::{Background, Changes, Exchange, Poll, changes},
+    sender::{Background, Changes, Exchange, Origin, Poll, changes},
 };
 use restman_collection::Collection;
 use restman_engine::{Event, RunOptions, Scope, Summary, Variables, parse_data, run};
@@ -24,8 +24,8 @@ pub(crate) struct DataFile {
 
 /// Settings and results of the runner tab.
 pub(crate) struct Runner {
-    /// The folder to run; empty for the whole collection.
-    pub(crate) scope: ItemPath,
+    /// The folder or collection to run.
+    pub(crate) scope: Place,
     /// Requests in the scope that are left out.
     pub(crate) skipped: HashSet<ItemPath>,
     pub(crate) iterations: usize,
@@ -46,7 +46,7 @@ pub(crate) enum State {
 
 pub(crate) struct Running {
     pub(crate) started: Instant,
-    pub(crate) environment: Option<u64>,
+    pub(crate) origin: Origin,
     pub(crate) results: Results,
     work: Background<Message>,
 }
@@ -95,13 +95,13 @@ pub(crate) struct RunChanges {
 pub(crate) enum News {
     /// The result with this index has arrived.
     Execution(usize),
-    Changes(Option<u64>, RunChanges),
+    Changes(Origin, RunChanges),
 }
 
 impl Default for Runner {
     fn default() -> Self {
         Self {
-            scope: ItemPath::new(),
+            scope: Place::default(),
             skipped: HashSet::new(),
             iterations: 1,
             delay: 0,
@@ -130,7 +130,7 @@ impl Runner {
         request_paths(&collection.item)
             .into_iter()
             .enumerate()
-            .filter(|(_, path)| path.starts_with(&self.scope))
+            .filter(|(_, path)| path.starts_with(&self.scope.path))
             .collect()
     }
 
@@ -138,7 +138,7 @@ impl Runner {
         &mut self,
         collection: Collection,
         variables: Variables,
-        environment: Option<u64>,
+        origin: Origin,
         options: RunOptions,
         wake: impl Fn() + Clone + Send + 'static,
     ) {
@@ -163,7 +163,7 @@ impl Runner {
         self.selected = None;
         self.state = State::Running(Running {
             started: Instant::now(),
-            environment,
+            origin,
             results: Results::default(),
             work: Background::start(wake, async move |report| {
                 perform(collection, variables, options, report).await;
@@ -194,7 +194,7 @@ impl Runner {
                 }
                 Poll::Ready(Message::Finished(finished, changes)) => {
                     results.finished = Some(*finished);
-                    news.push(News::Changes(running.environment, changes));
+                    news.push(News::Changes(running.origin, changes));
                 }
                 Poll::Ready(Message::Error(error)) => results.error = Some(error),
                 Poll::Ended => {

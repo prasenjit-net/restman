@@ -4,7 +4,10 @@ use super::{
     theme::{self, colors},
     widgets,
 };
-use crate::app::{Command, Dialog, RestmanApp};
+use crate::{
+    app::{Command, Dialog, RestmanApp},
+    model::item_at,
+};
 use eframe::egui::{Align, Context, Id, Key, Layout, Modal, Response, ScrollArea, TextEdit, Ui};
 use restman_convert::import_curl;
 
@@ -23,7 +26,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
             ui.set_width(if wide { 640.0 } else { 380.0 });
             ui.spacing_mut().item_spacing.y = 10.0;
             let cancelled = match dialog {
-                Dialog::Rename { path, name } => {
+                Dialog::Rename { place, name } => {
                     ui.heading("Rename");
                     let field = ui.add(
                         TextEdit::singleline(name)
@@ -41,7 +44,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         let valid = !name.trim().is_empty();
                         let button = widgets::primary(ui, valid, "Rename");
                         if (button.clicked() || entered) && valid {
-                            commands.push(Command::Rename(path.clone(), name.trim().to_owned()));
+                            commands.push(Command::Rename(place.clone(), name.trim().to_owned()));
                         }
                     })
                 }
@@ -70,11 +73,10 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         }
                     })
                 }
-                Dialog::Delete(path) => {
-                    let item = app
-                        .collection
-                        .as_ref()
-                        .and_then(|open| crate::model::item_at(&open.content().item, path));
+                Dialog::Delete(place) => {
+                    let mut open = app.collections.iter();
+                    let open = open.find(|open| open.id == place.collection);
+                    let item = open.and_then(|open| item_at(&open.content().item, &place.path));
                     let name = item.map(|item| item.name()).unwrap_or_default();
                     ui.heading(format!("Delete \u{201c}{name}\u{201d}?"));
                     if let Some(restman_collection::Item::Folder(folder)) = item
@@ -84,7 +86,7 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                     }
                     buttons(ui, |ui| {
                         if widgets::primary(ui, true, "Delete").clicked() {
-                            commands.push(Command::Delete(path.clone()));
+                            commands.push(Command::Delete(place.clone()));
                         }
                     })
                 }

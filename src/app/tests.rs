@@ -12,6 +12,14 @@ const SHOP: &str = concat!(
     "/crates/collection/tests/fixtures/shop.postman_collection.json"
 );
 
+/// The id of the first collection a new app opens.
+const FIRST: u64 = GLOBALS + 2;
+
+/// An item of the first collection.
+fn at(path: &[usize]) -> Place {
+    Place::new(FIRST, path.to_vec())
+}
+
 fn window(app: RestmanApp) -> Harness<'static, RestmanApp> {
     sized_window(app, [1280.0, 760.0])
 }
@@ -121,11 +129,7 @@ fn browsing_opens_previews_and_changes_nothing() {
         harness.run();
     }
     screenshot(&mut harness, "browse");
-    let requests: Vec<_> = harness
-        .state()
-        .collection
-        .as_ref()
-        .unwrap()
+    let requests: Vec<_> = harness.state().collections[0]
         .content()
         .requests()
         .iter()
@@ -136,7 +140,7 @@ fn browsing_opens_previews_and_changes_nothing() {
     assert_eq!(app.tabs.len(), 1);
     assert!(app.tabs[0].preview);
     assert!(app.dirty_files().is_empty());
-    let document = &app.collection.as_ref().unwrap().file.document;
+    let document = &app.collections[0].file.document;
     assert_eq!(
         document.to_json().unwrap(),
         fs::read_to_string(SHOP).unwrap()
@@ -150,7 +154,7 @@ fn a_failed_open_keeps_the_current_collection() {
     assert!(app.error.is_none());
     app.open("missing.json".into());
     assert!(app.error.as_ref().unwrap().contains("missing.json"));
-    assert_eq!(app.collection.unwrap().content().name(), "Shop API");
+    assert_eq!(app.collections[0].content().name(), "Shop API");
 }
 
 #[test]
@@ -186,7 +190,7 @@ fn a_request_is_created_sent_and_saved() {
     click(&mut harness, "Cookies");
     harness.get_by_label("sid");
 
-    assert!(harness.state().collection.as_ref().unwrap().file.dirty);
+    assert!(harness.state().collections[0].file.dirty);
     command(&mut harness, Key::S);
     assert!(harness.state().dirty_files().is_empty());
     let saved = read(&path);
@@ -263,7 +267,7 @@ fn unsaved_changes_and_foreign_edits_are_asked_about() {
     let ctx = harness.ctx.clone();
     harness
         .state_mut()
-        .apply(Command::Rename(vec![0], "B".into()), &ctx);
+        .apply(Command::Rename(at(&[0]), "B".into()), &ctx);
     harness.state_mut().apply(Command::Quit, &ctx);
     harness.run_steps(3);
     screenshot(&mut harness, "unsaved");
@@ -285,7 +289,7 @@ fn unsaved_changes_and_foreign_edits_are_asked_about() {
     harness.state_mut().apply(Command::NewCollection, &ctx);
     harness.run_steps(3);
     assert!(harness.state().dialog.is_none());
-    assert_eq!(harness.state().collection.as_ref().unwrap().file.path, None);
+    assert_eq!(harness.state().collections[1].file.path, None);
 }
 
 #[test]
@@ -301,7 +305,7 @@ fn tabs_follow_their_requests() {
     let ctx = harness.ctx.clone();
     let app = harness.state_mut();
     for path in [vec![1, 0], vec![2]] {
-        let subject = Subject::Item(path);
+        let subject = Subject::Item(at(&path));
         app.apply(
             Command::Show {
                 subject,
@@ -315,6 +319,7 @@ fn tabs_follow_their_requests() {
     };
     app.apply(
         Command::Move {
+            collection: FIRST,
             from: vec![2],
             to: vec![0],
         },
@@ -322,25 +327,22 @@ fn tabs_follow_their_requests() {
     );
     assert_eq!(
         subjects(app),
-        [Subject::Item(vec![2, 0]), Subject::Item(vec![0])]
+        [Subject::Item(at(&[2, 0])), Subject::Item(at(&[0]))]
     );
-    app.apply(Command::Duplicate(vec![2]), &ctx);
-    let names: Vec<_> = app
-        .collection
-        .as_ref()
-        .unwrap()
+    app.apply(Command::Duplicate(at(&[2])), &ctx);
+    let names: Vec<_> = app.collections[0]
         .content()
         .item
         .iter()
         .map(|item| item.name().to_owned())
         .collect();
     assert_eq!(names, ["C", "A", "F", "F copy"]);
-    let copied = app.collection.as_ref().unwrap().content().requests()[3];
+    let copied = app.collections[0].content().requests()[3];
     assert_eq!((copied.name.as_deref(), &copied.id), (Some("B"), &None));
-    app.apply(Command::Delete(vec![2]), &ctx);
+    app.apply(Command::Delete(at(&[2])), &ctx);
     assert_eq!(
         subjects(app),
-        [Subject::Item(vec![0]), Subject::Item(vec![2])]
+        [Subject::Item(at(&[0])), Subject::Item(at(&[2]))]
     );
     harness.run();
 }
@@ -407,7 +409,7 @@ fn every_editor_opens_without_touching_the_file() {
             Section::PreRequest,
             Section::Tests,
         ] {
-            let subject = Subject::Item(path.clone());
+            let subject = Subject::Item(at(&path));
             let app = harness.state_mut();
             app.apply(
                 Command::Show {
@@ -430,7 +432,7 @@ fn every_editor_opens_without_touching_the_file() {
     }
     let app = harness.state();
     assert!(app.dirty_files().is_empty());
-    let document = &app.collection.as_ref().unwrap().file.document;
+    let document = &app.collections[0].file.document;
     assert_eq!(
         document.to_json().unwrap(),
         fs::read_to_string(&path).unwrap()
@@ -459,7 +461,7 @@ fn requests_are_reordered_by_dragging() {
         harness.run_steps(2);
         harness.drop_at(to);
         harness.run_steps(2);
-        let collection = harness.state().collection.as_ref().unwrap();
+        let collection = &harness.state().collections[0];
         serde_json::to_value(&collection.content().item).unwrap()
     };
     let names = |items: &Value| -> Vec<String> {
@@ -509,7 +511,7 @@ fn curl_commands_are_imported_and_exported() {
     screenshot(&mut harness, "import");
     click(&mut harness, "Import");
     let app = harness.state();
-    assert_eq!(app.tabs[app.active].subject, Subject::Item(vec![0, 1]));
+    assert_eq!(app.tabs[app.active].subject, Subject::Item(at(&[0, 1])));
     assert!(app.error.as_ref().unwrap().contains("--proxy"));
     let top = harness.get_by_label("Send").rect().top();
     assert!(top < 200.0, "the message pushes the request away: {top}");
@@ -556,10 +558,7 @@ fn history_reopens_requests_as_they_were() {
 
     // The next session has the same collection and history.
     let mut harness = restored(None);
-    assert_eq!(
-        harness.state().collection.as_ref().unwrap().file.path,
-        Some(path.clone())
-    );
+    assert_eq!(harness.state().collections[0].file.path, Some(path.clone()));
     harness
         .get_by_role_and_label(egui::accesskit::Role::Tab, "History")
         .click();
@@ -582,7 +581,7 @@ fn history_reopens_requests_as_they_were() {
     click(&mut harness, "Cancel");
     command(&mut harness, Key::S);
     let app = harness.state();
-    assert_eq!(app.tabs[0].subject, Subject::Item(vec![1]));
+    assert_eq!(app.tabs[0].subject, Subject::Item(at(&[1])));
     assert!(app.drafts.is_empty());
     assert_eq!(app.dirty_files().len(), 1);
     #[cfg(unix)]
@@ -607,7 +606,7 @@ fn a_request_needs_no_collection() {
     command(&mut harness, Key::Enter);
     wait_for_reply(&mut harness);
     assert_eq!(server.received()[0].target, "/quick");
-    assert!(harness.state().collection.is_none());
+    assert!(harness.state().collections.is_empty());
 }
 
 #[test]
@@ -632,7 +631,7 @@ fn folders_run_with_data_and_results_can_be_inspected() {
     let data = directory.path().join("rows.csv");
     fs::write(&data, "n\n1\n2\n3\n").unwrap();
     let app = harness.state_mut();
-    app.apply(Command::SetUpRun(vec![1]), &ctx);
+    app.apply(Command::SetUpRun(at(&[1])), &ctx);
     app.runner.load_data(data).unwrap();
     harness.run();
     click(&mut harness, "Left out");
@@ -657,10 +656,7 @@ fn folders_run_with_data_and_results_can_be_inspected() {
     harness.run_steps(3);
     screenshot(&mut harness, "console");
     let app = harness.state();
-    assert_eq!(
-        app.collection.as_ref().unwrap().session["last"],
-        Some(json!(3))
-    );
+    assert_eq!(app.collections[0].session["last"], Some(json!(3)));
     let finished = app.runner.results().unwrap().finished.as_ref().unwrap();
     assert_eq!(finished.summary.failures(), 1);
     assert!(
@@ -683,7 +679,7 @@ fn a_stopped_run_keeps_its_results() {
     let mut harness = opened(&path);
     let ctx = harness.ctx.clone();
     let app = harness.state_mut();
-    app.apply(Command::SetUpRun(vec![]), &ctx);
+    app.apply(Command::SetUpRun(at(&[])), &ctx);
     app.runner.iterations = 1000;
     app.apply(Command::StartRun, &ctx);
     let started = Instant::now();
@@ -867,10 +863,10 @@ fn showcase(directory: &Path, size: [f32; 2]) -> Harness<'static, RestmanApp> {
     app.open_environment(environment);
     let mut harness = sized_window(app, size);
     let ctx = harness.ctx.clone();
-    let folder = Command::ToggleFolder(vec![0]);
+    let folder = Command::ToggleFolder(at(&[0]));
     harness.state_mut().apply(folder, &ctx);
     for path in [vec![0, 2], vec![0, 0]] {
-        let subject = Subject::Item(path);
+        let subject = Subject::Item(at(&path));
         let command = Command::Show {
             subject,
             preview: false,
@@ -979,7 +975,7 @@ fn the_palette_finds_requests_and_commands() {
     harness.run_steps(3);
     let app = harness.state();
     assert!(app.finder.is_none());
-    assert_eq!(app.tabs[app.active].subject, Subject::Item(vec![0, 1]));
+    assert_eq!(app.tabs[app.active].subject, Subject::Item(at(&[0, 1])));
 
     command(&mut harness, Key::K);
     harness.event(egui::Event::Text("> togco".into()));
@@ -1006,7 +1002,7 @@ fn the_tree_can_be_searched_and_folded() {
     assert!(harness.query_by_label("Get shipment").is_none());
     click(&mut harness, "Clear the filter");
     harness.get_by_label("Get shipment");
-    click(&mut harness, "Fold or unfold the collection");
+    click(&mut harness, "Fold or unfold Shipping API");
     assert!(harness.query_by_label("Get shipment").is_none());
 }
 
@@ -1025,7 +1021,7 @@ fn tabs_can_be_put_in_another_order() {
     harness.drop_at(to);
     harness.run_steps(3);
     let app = harness.state();
-    assert_eq!(app.tabs[0].subject, Subject::Item(vec![0, 0]));
+    assert_eq!(app.tabs[0].subject, Subject::Item(at(&[0, 0])));
     assert_eq!(app.active, 0);
 }
 
@@ -1389,4 +1385,381 @@ fn graphql_is_typed_with_help() {
     let graphql = &request["body"]["graphql"];
     assert_eq!(graphql["query"], json!("query {\n  a(b: \"c\")\n}"));
     assert_eq!(graphql["variables"], json!("{\"b\" 1}"));
+}
+
+/// Two collections that use the same names for different things.
+fn two(directory: &Path, base: &str) -> [PathBuf; 2] {
+    ["Orders", "Users"].map(|name| {
+        let script = script("test", "pm.collectionVariables.set('last', pm.info.requestName);");
+        let auth = json!({"type": "bearer", "bearer": [{"key": "token", "value": name}]});
+        let collection = json!({
+            "info": {"name": name, "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+            "auth": auth,
+            "item": [
+                {"name": format!("List {name}"), "request": "{{base}}/{{who}}", "event": [script]},
+                {"name": format!("{name} folder"), "item": [
+                    {"name": format!("Get {name}"), "request": "{{base}}/{{who}}/1"}]}
+            ],
+            "variable": [{"key": "base", "value": base}, {"key": "who", "value": name.to_lowercase()}]
+        });
+        let path = directory.join(format!("{name}.json"));
+        fs::write(&path, format!("{collection:#}")).unwrap();
+        path
+    })
+}
+
+fn both(paths: &[PathBuf]) -> Harness<'static, RestmanApp> {
+    let mut app = RestmanApp::default();
+    app.open_all(paths.to_vec());
+    assert_eq!(app.error, None);
+    window(app)
+}
+
+fn names(app: &RestmanApp) -> Vec<&str> {
+    let open = app.collections.iter();
+    open.map(|open| open.content().name()).collect()
+}
+
+/// Choose from the menu of a row in the tree.
+fn choose(harness: &mut Harness<'_, RestmanApp>, row: &str, action: &str) {
+    harness.get_by_label(row).hover();
+    harness.run_steps(2);
+    click(harness, &format!("More actions for {row}"));
+    if action == "Close" {
+        screenshot(harness, "collection-menu");
+    }
+    click(harness, action);
+}
+
+#[test]
+fn requests_use_their_own_collection() {
+    let server = Server::accepting();
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = both(&two(directory.path(), &server.url()));
+    assert_eq!(names(harness.state()), ["Orders", "Users"]);
+    for name in ["List Orders", "List Users"] {
+        choose(&mut harness, name, "Open");
+        command(&mut harness, Key::Enter);
+        wait_for_reply(&mut harness);
+    }
+    screenshot(&mut harness, "collections");
+    let received = server.received();
+    assert_eq!(received[0].target, "/orders");
+    assert_eq!(received[0].header("authorization"), Some("Bearer Orders"));
+    assert_eq!(received[1].target, "/users");
+    assert_eq!(received[1].header("authorization"), Some("Bearer Users"));
+    let session = |index: usize| harness.state().collections[index].session["last"].clone();
+    assert_eq!(session(0), Some(json!("List Orders")));
+    assert_eq!(session(1), Some(json!("List Users")));
+
+    // Going to a tab goes to its collection.
+    harness.get_by_label("Users: 2 requests");
+    click(&mut harness, "List Orders tab");
+    harness.get_by_label("Orders: 2 requests");
+    let host = harness.state().variables().collection["who"].clone();
+    assert_eq!(host, json!("orders"));
+    command(&mut harness, Key::N);
+    let app = harness.state();
+    assert_eq!(app.collections[0].content().item.len(), 3);
+    assert_eq!(app.collections[1].content().item.len(), 2);
+}
+
+#[test]
+fn a_reply_goes_to_the_collection_it_was_sent_from() {
+    let server = Server::start(|_| {
+        std::thread::sleep(Duration::from_millis(200));
+        Reply::new("200 OK", "")
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = both(&two(directory.path(), &server.url()));
+    choose(&mut harness, "List Orders", "Open");
+    command(&mut harness, Key::Enter);
+    click(&mut harness, "List Users");
+    wait_for_reply(&mut harness);
+    let app = harness.state();
+    let last = app.collections[0].session["last"].clone();
+    assert_eq!(last, Some(json!("List Orders")));
+    assert!(app.collections[1].session.is_empty());
+}
+
+#[test]
+fn collections_are_saved_and_closed_on_their_own() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = two(directory.path(), "http://h");
+    let before = fs::read_to_string(&paths[1]).unwrap();
+    let mut harness = both(&paths);
+    let ctx = harness.ctx.clone();
+    click(&mut harness, "List Orders");
+    choose(&mut harness, "List Users", "Open");
+    let ids: Vec<_> = harness
+        .state()
+        .collections
+        .iter()
+        .map(|open| open.id)
+        .collect();
+    for (id, name) in ids.iter().zip(["New orders", "New users"]) {
+        let rename = Command::Rename(Place::new(*id, vec![0]), name.into());
+        harness.state_mut().apply(rename, &ctx);
+    }
+    harness.run();
+
+    // The active tab belongs to the other one.
+    choose(&mut harness, "Orders", "Save");
+    assert_eq!(read(&paths[0])["item"][0]["name"], json!("New orders"));
+    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), before);
+    let dirty = harness.state().dirty_files();
+    assert_eq!(dirty, [(FileId::Collection(ids[1]), "Users".into())]);
+
+    choose(&mut harness, "Orders", "Close");
+    assert!(harness.state().dialog.is_none(), "nothing would be lost");
+    assert_eq!(names(harness.state()), ["Users"]);
+    let app = harness.state();
+    assert!(
+        app.tabs
+            .iter()
+            .all(|tab| { tab.subject == Subject::Item(Place::new(ids[1], vec![0])) })
+    );
+    assert_eq!(app.tabs.len(), 1);
+
+    choose(&mut harness, "Users", "Close");
+    harness.get_by_label("Save your changes?");
+    click(&mut harness, "Cancel");
+    assert_eq!(names(harness.state()), ["Users"]);
+    choose(&mut harness, "Users", "Close");
+    click(&mut harness, "Don’t save");
+    let app = harness.state();
+    assert!(app.collections.is_empty() && app.tabs.is_empty());
+    assert_eq!(fs::read_to_string(&paths[1]).unwrap(), before);
+    harness.get_by_label("New collection");
+}
+
+#[test]
+fn quitting_asks_about_every_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = two(directory.path(), "http://h");
+    let mut harness = both(&paths);
+    let ctx = harness.ctx.clone();
+    let ids: Vec<_> = harness
+        .state()
+        .collections
+        .iter()
+        .map(|open| open.id)
+        .collect();
+    for id in ids {
+        let rename = Command::Rename(Place::root(id), format!("Renamed {id}"));
+        harness.state_mut().apply(rename, &ctx);
+    }
+    harness.state_mut().apply(Command::Quit, &ctx);
+    let app = harness.state_mut();
+    assert_eq!(app.at_risk(&Next::Quit).len(), 2);
+    app.apply(Command::SaveAll(Next::Quit), &ctx);
+    assert!(app.quitting);
+    for path in &paths {
+        let name = read(path)["info"]["name"].clone();
+        assert!(name.as_str().unwrap().starts_with("Renamed"));
+    }
+}
+
+#[test]
+fn all_collections_are_reopened() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = two(directory.path(), "http://h");
+    let data = directory.path().join("data");
+    let start =
+        |path: Option<&PathBuf>| RestmanApp::restored(Storage::new(data.clone()), path.cloned());
+    // What the previous version left behind.
+    fs::create_dir(&data).unwrap();
+    let old = json!({"collection": paths[1], "environments": []});
+    fs::write(data.join("workspace.json"), old.to_string()).unwrap();
+    let mut app = start(None);
+    assert_eq!(names(&app), ["Users"]);
+
+    // Opening a file twice does not list it twice.
+    app = start(Some(&paths[1]));
+    assert_eq!(names(&app), ["Users"]);
+    app = start(Some(&paths[0]));
+    assert_eq!(names(&app), ["Users", "Orders"]);
+    assert_eq!(app.current().unwrap().content().name(), "Orders");
+
+    // The one last used is still in use.
+    let users = Place::new(app.collections[0].id, vec![0]);
+    let show = Command::Show {
+        subject: Subject::Item(users),
+        preview: false,
+    };
+    app.apply(show, &egui::Context::default());
+    app = start(None);
+    assert_eq!(names(&app), ["Users", "Orders"]);
+    assert_eq!(app.current().unwrap().content().name(), "Users");
+
+    // One that is gone does not keep the other from opening.
+    fs::remove_file(&paths[1]).unwrap();
+    app = start(None);
+    assert_eq!(names(&app), ["Orders"]);
+    let error = app.error.clone().unwrap();
+    assert_eq!(error.matches("Users.json").count(), 1, "{error}");
+    let close = Command::CloseCollection(app.collections[0].id);
+    app.apply(close, &egui::Context::default());
+    assert!(start(None).collections.is_empty());
+}
+
+#[test]
+fn opening_an_open_file_reads_it_again_unless_edited() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = two(directory.path(), "http://h");
+    let mut app = RestmanApp::default();
+    app.open_all(paths.to_vec());
+    let id = app.collections[0].id;
+    let theirs = fs::read_to_string(&paths[0]).unwrap();
+    fs::write(&paths[0], theirs.replace("\"Orders\"", "\"Theirs\"")).unwrap();
+    // The same file by another path.
+    let other = directory.path().join(".").join("Orders.json");
+    app.open_all(vec![other]);
+    assert_eq!(names(&app), ["Theirs", "Users"]);
+    assert_eq!(app.collections[0].id, id);
+    assert_eq!(app.current().unwrap().id, id);
+
+    let ctx = egui::Context::default();
+    app.apply(Command::Rename(Place::root(id), "Mine".into()), &ctx);
+    fs::write(&paths[0], theirs).unwrap();
+    app.open_all(vec![paths[0].clone(), "missing.json".into()]);
+    assert_eq!(names(&app), ["Mine", "Users"], "edits are kept");
+    assert!(app.error.unwrap().contains("missing.json"));
+}
+
+#[test]
+fn drafts_stay_with_their_collection() {
+    let server = Server::accepting();
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = both(&two(directory.path(), &server.url()));
+    let ctx = harness.ctx.clone();
+    click(&mut harness, "List Orders");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    click(&mut harness, "List Users");
+
+    // Sent again from the history, a request uses the variables it had.
+    let again = Command::OpenHistory {
+        index: 0,
+        preview: false,
+    };
+    harness.state_mut().apply(again, &ctx);
+    harness.run();
+    screenshot(&mut harness, "collections-draft");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    assert_eq!(server.received()[1].target, "/orders");
+    command(&mut harness, Key::S);
+    let app = harness.state();
+    assert_eq!(app.collections[0].content().item.len(), 3);
+    assert_eq!(app.collections[1].content().item.len(), 2);
+
+    // A draft outlives its collection.
+    let again = Command::OpenHistory {
+        index: 0,
+        preview: false,
+    };
+    let app = harness.state_mut();
+    app.apply(again, &ctx);
+    let orders = app.collections[0].id;
+    app.apply(Command::Discard(Next::CloseCollection(orders)), &ctx);
+    assert_eq!(app.drafts.len(), 1);
+    assert_eq!(app.drafts[0].collection, Some(app.collections[0].id));
+    assert_eq!(names(app), ["Users"]);
+    harness.run_steps(3);
+}
+
+#[test]
+fn a_run_belongs_to_one_collection() {
+    let server = Server::accepting();
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = both(&two(directory.path(), &server.url()));
+    choose(&mut harness, "Orders", "Run…");
+    click(&mut harness, "Run 2 requests");
+    // Looking at something else does not redirect it.
+    click(&mut harness, "List Users");
+    run_finished(&mut harness);
+    let mut targets: Vec<_> = server
+        .received()
+        .into_iter()
+        .map(|sent| sent.target)
+        .collect();
+    targets.sort();
+    assert_eq!(targets, ["/orders", "/orders/1"]);
+    let app = harness.state();
+    assert!(app.collections[0].session.contains_key("last"));
+    assert!(app.collections[1].session.is_empty());
+
+    choose(&mut harness, "Users", "Close");
+    assert!(harness.state().runner.results().is_some());
+    choose(&mut harness, "Orders", "Close");
+    let app = harness.state();
+    assert!(app.runner.results().is_none() && app.tabs.is_empty());
+}
+
+#[test]
+fn items_do_not_move_to_another_collection() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = both(&two(directory.path(), "http://h"));
+    let before: Vec<_> = harness
+        .state()
+        .collections
+        .iter()
+        .map(|open| open.content().clone())
+        .collect();
+    let from = harness.get_by_label("List Orders").rect().center();
+    let to = harness.get_by_label("List Users").rect().center();
+    harness.drag_at(from);
+    harness.run_steps(2);
+    harness.hover_at(from + egui::vec2(0.0, 12.0));
+    harness.run_steps(2);
+    harness.hover_at(to);
+    harness.run_steps(2);
+    harness.drop_at(to);
+    harness.run_steps(3);
+    let app = harness.state();
+    assert!(app.dirty_files().is_empty());
+    assert!(
+        app.collections
+            .iter()
+            .zip(&before)
+            .all(|(open, before)| open.content() == before)
+    );
+}
+
+#[test]
+fn every_collection_is_searched_and_an_opened_one_is_in_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = two(directory.path(), "http://h");
+    let items: Vec<_> = (0..80)
+        .map(|n| json!({"name": format!("R{n}"), "request": "u"}))
+        .collect();
+    let long = project(directory.path(), "http://h", Value::Array(items));
+    let mut harness = both(&[long]);
+    assert!(harness.query_by_label("R0").is_some());
+    harness.state_mut().filter = "R1".into();
+    harness.state_mut().open_all(paths.to_vec());
+    harness.run_steps(15);
+    harness.get_by_label("Users");
+    harness.get_by_label("List Users");
+    assert!(harness.query_by_label("R0").is_none());
+
+    harness.state_mut().filter = "/1".into();
+    harness.run_steps(15);
+    screenshot(&mut harness, "collections-filter");
+    harness.get_by_label("Get Orders");
+    harness.get_by_label("Get Users");
+    assert!(harness.query_by_label("API").is_none());
+    harness.state_mut().filter.clear();
+
+    command(&mut harness, Key::K);
+    harness.event(egui::Event::Text("getorders".into()));
+    harness.run_steps(3);
+    screenshot(&mut harness, "collections-palette");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    let app = harness.state();
+    let orders = app.collections[1].id;
+    let subject = &app.tab().unwrap().subject;
+    assert_eq!(*subject, Subject::Item(Place::new(orders, vec![1, 0])));
 }

@@ -83,11 +83,17 @@ impl<T: Send + 'static> Background<T> {
 
 pub(crate) type Reporter<T> = Box<dyn Fn(T)>;
 
+/// Whose variables were used, which is where scripts' changes go.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Origin {
+    pub(crate) collection: Option<u64>,
+    pub(crate) environment: Option<u64>,
+}
+
 /// A request under way.
 pub(crate) struct Pending {
     pub(crate) started: Instant,
-    /// The environment whose variables were used.
-    pub(crate) environment: Option<u64>,
+    pub(crate) origin: Origin,
     /// The request as it was, with inherited auth written out.
     pub(crate) item: RequestItem,
     work: Background<Exchange>,
@@ -137,11 +143,7 @@ pub(crate) fn changes(before: &Scope, after: &Scope) -> Changes {
 }
 
 /// Start sending. `wake` is called once there is something to pick up.
-pub(crate) fn start(
-    job: Job,
-    environment: Option<u64>,
-    wake: impl Fn() + Clone + Send + 'static,
-) -> Pending {
+pub(crate) fn start(job: Job, origin: Origin, wake: impl Fn() + Clone + Send + 'static) -> Pending {
     let mut item = match item_at(&job.collection.item, &job.path) {
         Some(Item::Request(item)) => (**item).clone(),
         _ => RequestItem::default(),
@@ -158,7 +160,7 @@ pub(crate) fn start(
     }
     Pending {
         started: Instant::now(),
-        environment,
+        origin,
         item,
         work: Background::start(wake, async move |report| report(perform(job).await)),
     }

@@ -10,6 +10,8 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Workspace {
+    pub(crate) collections: Vec<PathBuf>,
+    /// The collection last used. Older versions had only this one open.
     pub(crate) collection: Option<PathBuf>,
     pub(crate) environments: Vec<PathBuf>,
     /// The environment in use.
@@ -117,4 +119,10 @@ impl Storage {
 /// Stays valid when the app is next started from another folder.
 pub(crate) fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether two paths lead to one file, through links or otherwise.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| absolute(path));
+    real(a) == real(b)
 }

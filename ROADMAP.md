@@ -5,47 +5,39 @@ Features planned for Restman, in the order they are meant to be built. See
 
 ## Next
 
-### 1. Several collections open at once
-
-Opening a collection currently replaces the open one.
-
-*Done when* the sidebar lists every open collection, each can be saved and closed
-on its own, requests use their own collection's variables, and all of them are
-reopened at the next start.
-
-### 2. Undo for delete
+### 1. Undo for delete
 
 Deleting a request or folder cannot be undone.
 
 *Done when* the message shown after deleting has an Undo button that puts the
 item back where it was, with everything in it.
 
-### 3. Search in responses
+### 2. Search in responses
 
 *Done when* Cmd+F (Ctrl+F on Windows and Linux) finds text in a response body,
 shows the number of matches, steps through them, and unfolds JSON that hides one.
 
 ## Later
 
-### 4. Saved example responses
+### 3. Saved example responses
 
 Examples in a collection are kept in its file, but the app does not show them.
 
 *Done when* a request's examples can be viewed, renamed and deleted, and a
 response can be saved as a new one.
 
-### 5. Cookie manager
+### 4. Cookie manager
 
 Cookies are stored and sent, but cannot be changed.
 
 *Done when* cookies can be listed by domain, added, edited, deleted and cleared.
 
-### 6. More imports
+### 5. More imports
 
 *Done when* OpenAPI 3 files and Postman v2.0 collections can be imported as new
 v2.1 collections, and anything that could not be carried over is listed.
 
-### 7. Secrets in the system keychain
+### 6. Secrets in the system keychain
 
 History and the proxy and certificate settings are stored unencrypted, in files
 only the user's account can read.

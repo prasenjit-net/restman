@@ -5,7 +5,10 @@ use super::{
     theme::{self, colors},
     widgets::{self, shortcut},
 };
-use crate::app::{Command, FileId, RestmanApp, SidebarView, Subject};
+use crate::{
+    app::{Command, FileId, RestmanApp, SidebarView, Subject},
+    model::Place,
+};
 use eframe::egui::{
     self, Align2, Button, MenuBar, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand,
     WidgetInfo, pos2, vec2,
@@ -47,17 +50,18 @@ impl Entry {
 pub(crate) fn menus(app: &RestmanApp) -> Vec<(&'static str, Vec<Vec<Entry>>)> {
     let subject = app.tab().map(|tab| &tab.subject);
     let item = match subject {
-        Some(Subject::Item(path)) if !path.is_empty() => Some(path.clone()),
+        Some(Subject::Item(place)) if !place.path.is_empty() => Some(place.clone()),
         _ => None,
     };
     let request = subject.is_some_and(|subject| app.request(subject).is_some());
-    let has_collection = app.collection.is_some();
+    let has_collection = app.current().is_some();
+    let collection = app.current().map_or(0, |open| open.id);
     let can_save = app.active_file().is_some();
     let parent = |folder| Command::Add {
-        parent: Vec::new(),
+        parent: None,
         folder,
     };
-    let on_item = |command: fn(Vec<usize>) -> Command| command(item.clone().unwrap_or_default());
+    let on_item = |command: fn(Place) -> Command| command(item.clone().unwrap_or_default());
     let any_item = item.is_some();
     let save = match app.active_file() {
         Some(FileId::Draft(_)) => "Save to collection",
@@ -98,6 +102,12 @@ pub(crate) fn menus(app: &RestmanApp) -> Vec<(&'static str, Vec<Vec<Entry>>)> {
                     entry("Close tab", Icon::Cross, Command::CloseTab(app.active))
                         .key("W")
                         .when(subject.is_some()),
+                    entry(
+                        "Close collection",
+                        Icon::Box,
+                        Command::CloseCollection(collection),
+                    )
+                    .when(has_collection),
                     entry("Settings…", Icon::Gear, Command::AskSettings).key(","),
                 ],
             ],
@@ -161,8 +171,12 @@ pub(crate) fn menus(app: &RestmanApp) -> Vec<(&'static str, Vec<Vec<Entry>>)> {
                         .when(request),
                 ],
                 vec![
-                    entry("Run collection…", Icon::Run, Command::SetUpRun(Vec::new()))
-                        .when(has_collection),
+                    entry(
+                        "Run collection…",
+                        Icon::Run,
+                        Command::SetUpRun(Place::root(collection)),
+                    )
+                    .when(has_collection),
                 ],
             ],
         ),

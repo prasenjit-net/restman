@@ -7,8 +7,8 @@ use super::{
     widgets::{self, menu_item},
 };
 use crate::{
-    app::{Command, OpenCollection, RestmanApp, SidebarView, Subject},
-    model::{ItemPath, RowKind, TreeRow, drop_target, matching_rows, tree_rows},
+    app::{Command, FileId, OpenCollection, RestmanApp, SidebarView, Subject},
+    model::{ItemPath, Place, RowKind, TreeRow, drop_target, matching_rows, tree_rows},
 };
 use eframe::egui::{
     self, Align2, DragAndDrop, Popup, Rect, Response, RichText, ScrollArea, Sense, Stroke,
@@ -55,8 +55,8 @@ fn collections(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
     head(ui, "Collections", |ui| {
         let add = widgets::icon_button(ui, Icon::Plus, "Add or open");
         Popup::menu(&add).show(|ui| {
-            if app.collection.is_some() {
-                add_menu(ui, &ItemPath::new(), commands);
+            if app.current().is_some() {
+                add_menu(ui, None, commands);
                 separator(ui);
             }
             for (name, icon, command) in [
@@ -70,7 +70,7 @@ fn collections(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             }
         });
     });
-    let Some(open) = &app.collection else {
+    if app.collections.is_empty() {
         let text = "Open a Postman collection to see its requests here.";
         widgets::empty(ui, "", text, |ui| {
             if ui.button("Open…").clicked() {
@@ -78,14 +78,16 @@ fn collections(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             }
         });
         return;
-    };
+    }
     filter(ui, &mut app.filter);
     let subject = app.tabs.get(app.active).map(|tab| &tab.subject);
     let selected = match subject {
-        Some(Subject::Item(path)) => Some(path),
+        Some(Subject::Item(place)) => Some(place),
         _ => None,
     };
-    tree(ui, open, app.filter.trim(), selected, commands);
+    let reveal = app.reveal.take();
+    let search = app.filter.trim();
+    tree(ui, &app.collections, search, selected, reveal, commands);
 }
 
 fn filter(ui: &mut Ui, text: &mut String) {
@@ -201,114 +203,154 @@ fn history(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
         });
 }
 
-fn add_menu(ui: &mut Ui, parent: &ItemPath, commands: &mut Vec<Command>) {
+fn add_menu(ui: &mut Ui, parent: Option<&Place>, commands: &mut Vec<Command>) {
     for (name, icon, folder) in [
         ("New request", Icon::Plus, false),
         ("New folder", Icon::Folder, true),
     ] {
         if menu_item(ui, true, Some(icon), name, "").clicked() {
-            let parent = parent.clone();
+            let parent = parent.cloned();
             commands.push(Command::Add { parent, folder });
         }
     }
 }
 
 /// Something to do with an item.
-type Action = (&'static str, Icon, fn(ItemPath) -> Command);
+type Action = (&'static str, Icon, fn(Place) -> Command);
 
-/// For the collection itself, whose path is empty, as well.
-fn row_menu(ui: &mut Ui, path: &ItemPath, container: bool, commands: &mut Vec<Command>) {
-    let show = |path: &ItemPath| Command::Show {
-        subject: Subject::Item(path.clone()),
-        preview: false,
-    };
+fn row_menu(ui: &mut Ui, place: &Place, container: bool, commands: &mut Vec<Command>) {
     if container {
-        add_menu(ui, path, commands);
-        separator(ui);
-        if menu_item(ui, true, Some(Icon::Run), "Run…", "").clicked() {
-            commands.push(Command::SetUpRun(path.clone()));
-        }
-        let name = if path.is_empty() {
-            "Variables, auth and scripts"
-        } else {
-            "Auth and scripts"
-        };
-        if menu_item(ui, true, Some(Icon::Gear), name, "").clicked() {
-            commands.push(show(path));
-        }
-        separator(ui);
+        container_menu(ui, place, "Auth and scripts", commands);
     } else if menu_item(ui, true, Some(Icon::Run), "Open", "").clicked() {
-        commands.push(show(path));
+        commands.push(show_item(place));
     }
     let entries: [Action; 3] = [
         ("Rename…", Icon::Pen, Command::AskRename),
         ("Duplicate", Icon::Copy, Command::Duplicate),
         ("Delete…", Icon::Trash, Command::AskDelete),
     ];
-    // The collection cannot be copied or deleted from within itself.
-    let count = if path.is_empty() { 1 } else { entries.len() };
-    for (name, icon, command) in &entries[..count] {
-        if menu_item(ui, true, Some(*icon), name, "").clicked() {
-            commands.push(command(path.clone()));
+    for (name, icon, command) in entries {
+        if menu_item(ui, true, Some(icon), name, "").clicked() {
+            commands.push(command(place.clone()));
         }
     }
 }
 
-/// The path of the row being dragged.
-struct Dragged(ItemPath);
+fn collection_menu(ui: &mut Ui, open: &OpenCollection, commands: &mut Vec<Command>) {
+    let place = Place::root(open.id);
+    container_menu(ui, &place, "Variables, auth and scripts", commands);
+    if menu_item(ui, true, Some(Icon::Pen), "Rename…", "").clicked() {
+        commands.push(Command::AskRename(place));
+    }
+    let unsaved = open.file.dirty || open.file.path.is_none();
+    if menu_item(ui, unsaved, Some(Icon::Save), "Save", "").clicked() {
+        commands.push(Command::SaveFile(FileId::Collection(open.id)));
+    }
+    if menu_item(ui, true, Some(Icon::Cross), "Close", "").clicked() {
+        commands.push(Command::CloseCollection(open.id));
+    }
+}
+
+/// What folders and collections have in common.
+fn container_menu(ui: &mut Ui, place: &Place, settings: &str, commands: &mut Vec<Command>) {
+    add_menu(ui, Some(place), commands);
+    separator(ui);
+    if menu_item(ui, true, Some(Icon::Run), "Run…", "").clicked() {
+        commands.push(Command::SetUpRun(place.clone()));
+    }
+    if menu_item(ui, true, Some(Icon::Gear), settings, "").clicked() {
+        commands.push(show_item(place));
+    }
+    separator(ui);
+}
+
+fn show_item(place: &Place) -> Command {
+    Command::Show {
+        subject: Subject::Item(place.clone()),
+        preview: false,
+    }
+}
+
+/// The row being dragged. It can only move within its collection.
+struct Dragged(Place);
+
+/// A line of the tree: an item, or its collection.
+struct Line<'a> {
+    open: &'a OpenCollection,
+    row: Option<TreeRow<'a>>,
+}
+
+fn lines<'a>(collections: &'a [OpenCollection], search: &str) -> Vec<Line<'a>> {
+    let mut lines = Vec::new();
+    for open in collections {
+        let items = &open.content().item;
+        let rows = if !search.is_empty() {
+            matching_rows(items, search)
+        } else if open.collapsed {
+            Vec::new()
+        } else {
+            tree_rows(items, &open.open_folders)
+        };
+        if search.is_empty() || !rows.is_empty() {
+            lines.push(Line { open, row: None });
+        }
+        let rows = rows.into_iter().map(Some);
+        lines.extend(rows.map(|row| Line { open, row }));
+    }
+    lines
+}
 
 fn tree(
     ui: &mut Ui,
-    open: &OpenCollection,
+    collections: &[OpenCollection],
     search: &str,
-    selected: Option<&ItemPath>,
+    selected: Option<&Place>,
+    reveal: Option<u64>,
     commands: &mut Vec<Command>,
 ) {
-    let items = &open.content().item;
     let searching = !search.is_empty();
-    let rows = if searching {
-        matching_rows(items, search)
-    } else if open.collapsed {
-        Vec::new()
-    } else {
-        tree_rows(items, &open.open_folders)
-    };
-    if searching && rows.is_empty() {
+    let lines = lines(collections, search);
+    if lines.is_empty() {
         note(ui, &format!("No request matches \u{201c}{search}\u{201d}."));
         return;
     }
     let height = theme::row_height();
-    ScrollArea::vertical()
-        .id_salt("tree")
-        .auto_shrink(false)
-        .show_rows(ui, height, rows.len() + 1, |ui, range| {
-            for index in range {
-                if index == 0 {
-                    root(ui, open, searching, selected, commands);
-                    continue;
-                }
-                let row = &rows[index - 1];
-                let response = tree_row(ui, row, selected == Some(&row.path), commands);
-                if !searching {
-                    response.dnd_set_drag_payload(Dragged(row.path.clone()));
-                    drop_zone(ui, &response, row, commands);
-                }
-                let is_folder = matches!(row.kind, RowKind::Folder { .. });
-                if response.clicked() && is_folder {
-                    if !searching {
-                        commands.push(Command::ToggleFolder(row.path.clone()));
-                    }
-                } else if response.clicked() || response.double_clicked() {
-                    commands.push(Command::Show {
-                        subject: Subject::Item(row.path.clone()),
-                        preview: !response.double_clicked(),
-                    });
-                }
+    let mut area = ScrollArea::vertical().id_salt("tree").auto_shrink(false);
+    let mut roots = lines.iter();
+    let revealed = roots.position(|line| line.row.is_none() && Some(line.open.id) == reveal);
+    if let Some(index) = revealed {
+        area = area.vertical_scroll_offset(index as f32 * height);
+    }
+    area.show_rows(ui, height, lines.len(), |ui, range| {
+        for Line { open, row } in &lines[range] {
+            let selected = selected.filter(|place| place.collection == open.id);
+            let selected = selected.map(|place| &place.path);
+            let Some(row) = row else {
+                root(ui, open, searching, selected, commands);
+                continue;
+            };
+            let place = Place::new(open.id, row.path.clone());
+            let response = tree_row(ui, row, &place, selected == Some(&row.path), commands);
+            if !searching {
+                response.dnd_set_drag_payload(Dragged(place.clone()));
+                drop_zone(ui, &response, open.id, row, commands);
             }
-        });
+            let is_folder = matches!(row.kind, RowKind::Folder { .. });
+            if response.clicked() && is_folder {
+                if !searching {
+                    commands.push(Command::ToggleFolder(place));
+                }
+            } else if response.clicked() || response.double_clicked() {
+                commands.push(Command::Show {
+                    subject: Subject::Item(place),
+                    preview: !response.double_clicked(),
+                });
+            }
+        }
+    });
 }
 
-/// The row of the collection. Its arrow folds the tree; its name opens it.
+/// The row of a collection. Its arrow folds the tree; its name opens it.
 fn root(
     ui: &mut Ui,
     open: &OpenCollection,
@@ -323,7 +365,7 @@ fn root(
     let arrow = Rect::from_center_size(pos2(rect.left() + 16.0, center), vec2(24.0, rect.height()));
     let fold = ui.interact(arrow, response.id.with("fold"), Sense::click());
     fold.widget_info(|| {
-        WidgetInfo::labeled(egui::Role::Button, true, "Fold or unfold the collection")
+        WidgetInfo::labeled(egui::Role::Button, true, format!("Fold or unfold {name}"))
     });
     let is_open = searching || !open.collapsed;
     widgets::caret(
@@ -334,7 +376,9 @@ fn root(
         is_open,
         colors().dim,
     );
-    let mut right = more(ui, rect, &response, name, &ItemPath::new(), true, commands);
+    let mut right = more(ui, rect, &response, name, |ui| {
+        collection_menu(ui, open, commands);
+    });
     if open.file.dirty {
         ui.painter()
             .circle_filled(pos2(right - 8.0, center), 4.0, colors().accent);
@@ -345,12 +389,9 @@ fn root(
     let width = right - at.x - 4.0;
     widgets::line(ui, at, Align2::LEFT_CENTER, name, font, colors().ink, width);
     if fold.clicked() {
-        commands.push(Command::FoldCollection);
+        commands.push(Command::FoldCollection(open.id));
     } else if response.clicked() {
-        commands.push(Command::Show {
-            subject: Subject::Item(ItemPath::new()),
-            preview: false,
-        });
+        commands.push(show_item(&Place::root(open.id)));
     }
     response.on_hover_text("Variables, auth and scripts of the collection");
 }
@@ -370,15 +411,7 @@ fn row_background(ui: &mut Ui, name: &str, selected: bool, sense: Sense) -> (Rec
 
 /// The menu of a row, behind a button that shows up with the pointer and
 /// behind a right click. Returns where the button starts.
-fn more(
-    ui: &mut Ui,
-    rect: Rect,
-    row: &Response,
-    name: &str,
-    path: &ItemPath,
-    container: bool,
-    commands: &mut Vec<Command>,
-) -> f32 {
+fn more(ui: &mut Ui, rect: Rect, row: &Response, name: &str, mut menu: impl FnMut(&mut Ui)) -> f32 {
     let center = pos2(rect.right() - 20.0, rect.center().y);
     let place = Rect::from_center_size(center, vec2(24.0, 22.0));
     let button = ui.interact(place, row.id.with("more"), Sense::click());
@@ -393,10 +426,10 @@ fn more(
         }
         icons::paint(ui.painter(), center, 15.0, Icon::Dots, colors().dim);
     }
-    Popup::menu(&button).show(|ui| row_menu(ui, path, container, commands));
+    Popup::menu(&button).show(&mut menu);
     Popup::context_menu(row)
         .id(row.id.with("context"))
-        .show(|ui| row_menu(ui, path, container, commands));
+        .show(&mut menu);
     if shown {
         place.left()
     } else {
@@ -404,8 +437,17 @@ fn more(
     }
 }
 
-fn drop_zone(ui: &Ui, response: &Response, row: &TreeRow, commands: &mut Vec<Command>) {
-    if !DragAndDrop::has_payload_of_type::<Dragged>(ui.ctx()) || !response.contains_pointer() {
+fn drop_zone(
+    ui: &Ui,
+    response: &Response,
+    collection: u64,
+    row: &TreeRow,
+    commands: &mut Vec<Command>,
+) {
+    let dragged = DragAndDrop::payload::<Dragged>(ui.ctx());
+    if dragged.is_none_or(|dragged| dragged.0.collection != collection)
+        || !response.contains_pointer()
+    {
         return;
     }
     let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) else {
@@ -428,13 +470,20 @@ fn drop_zone(ui: &Ui, response: &Response, row: &TreeRow, commands: &mut Vec<Com
     }
     if let Some(dragged) = response.dnd_release_payload::<Dragged>() {
         commands.push(Command::Move {
-            from: dragged.0.clone(),
+            collection,
+            from: dragged.0.path.clone(),
             to: target,
         });
     }
 }
 
-fn tree_row(ui: &mut Ui, row: &TreeRow, selected: bool, commands: &mut Vec<Command>) -> Response {
+fn tree_row(
+    ui: &mut Ui,
+    row: &TreeRow,
+    place: &Place,
+    selected: bool,
+    commands: &mut Vec<Command>,
+) -> Response {
     let (rect, response) = row_background(ui, row.name, selected, Sense::click_and_drag());
     let center = rect.center().y;
     let mut x = rect.left() + 10.0 + INDENT * row.path.len() as f32;
@@ -454,9 +503,9 @@ fn tree_row(ui: &mut Ui, row: &TreeRow, selected: bool, commands: &mut Vec<Comma
         }
     }
     let container = matches!(row.kind, RowKind::Folder { .. });
-    let right = more(
-        ui, rect, &response, row.name, &row.path, container, commands,
-    );
+    let right = more(ui, rect, &response, row.name, |ui| {
+        row_menu(ui, place, container, commands);
+    });
     let ink = if selected || response.contains_pointer() {
         colors().ink
     } else {

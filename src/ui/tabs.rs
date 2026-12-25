@@ -29,7 +29,7 @@ pub(crate) fn show(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
                 ui.add_space(4.0);
                 if widgets::icon_button(ui, Icon::Plus, "New tab").clicked() {
                     commands.push(Command::Add {
-                        parent: Vec::new(),
+                        parent: None,
                         folder: false,
                     });
                 }
