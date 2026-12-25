@@ -58,6 +58,17 @@ pub(crate) fn named(response: Response, name: &str) -> Response {
     response
 }
 
+/// For console output.
+pub(crate) fn level_color(level: &str) -> Color32 {
+    match level {
+        "error" => ERROR,
+        "warn" => REFERENCE,
+        "request" | "debug" => MUTED,
+        "sent" => BRIGHT,
+        _ => TEXT,
+    }
+}
+
 pub(crate) fn status_color(status: u16) -> Color32 {
     match status {
         200..=299 => GOOD,

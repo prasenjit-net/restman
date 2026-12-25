@@ -153,6 +153,22 @@ pub(crate) fn path_after_move(path: &[usize], from: &[usize], target: &[usize]) 
     }
 }
 
+/// Paths of all requests, in the order of [`Collection::requests`].
+pub(crate) fn request_paths(items: &[Item]) -> Vec<ItemPath> {
+    fn visit(items: &[Item], parent: &[usize], out: &mut Vec<ItemPath>) {
+        for (index, item) in items.iter().enumerate() {
+            let path = [parent, &[index]].concat();
+            match item {
+                Item::Folder(folder) => visit(&folder.item, &path, out),
+                Item::Request(_) => out.push(path),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(items, &[], &mut out);
+    out
+}
+
 /// Name and auth of the closest parent that sets any.
 pub(crate) fn inherited_auth<'a>(
     collection: &'a Collection,
@@ -287,5 +303,19 @@ mod tests {
         assert_eq!(from(&[0, 0, 0]), "F");
         assert_eq!(from(&[0]), "C");
         assert_eq!(from(&[1]), "C");
+    }
+
+    #[test]
+    fn request_paths_match_the_run_order() {
+        let mut collection = Collection::new("c");
+        collection.item = items();
+        let paths = request_paths(&collection.item);
+        assert_eq!(paths, [vec![0, 0], vec![1]]);
+        for (path, request) in paths.iter().zip(collection.requests()) {
+            assert_eq!(
+                item_at(&collection.item, path).unwrap().name(),
+                request.name.as_deref().unwrap()
+            );
+        }
     }
 }

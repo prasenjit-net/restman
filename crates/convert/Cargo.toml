@@ -1,0 +1,16 @@
+[package]
+name = "restman-convert"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+percent-encoding = "2"
+restman-collection = { path = "../collection" }
+restman-engine = { path = "../engine" }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+restman-test-server = { path = "../test-server" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

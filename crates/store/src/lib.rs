@@ -46,6 +46,26 @@ fn format_error(path: &Path, source: FormatError) -> StoreError {
     }
 }
 
+/// Save data of the app itself, readable by the user only since it may contain
+/// credentials.
+pub fn save_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let write = || {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory)?;
+        }
+        let directory = path.parent().unwrap_or(Path::new("."));
+        // Temporary files are private, and keep that when renamed.
+        let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+        staged.write_all(bytes)?;
+        staged.persist(path)?;
+        Ok(())
+    };
+    write().map_err(|source| StoreError::Write {
+        path: path.into(),
+        source,
+    })
+}
+
 fn save(path: &Path, text: io::Result<String>) -> Result<(), StoreError> {
     text.and_then(|text| write_atomically(path, text.as_bytes()))
         .map_err(|source| StoreError::Write {

@@ -4,7 +4,7 @@ use super::{
     syntax, theme,
 };
 use crate::{
-    app::{Command, OpenCollection, Section, Tab, keep_in_collection},
+    app::{Command, OpenCollection, Section, Subject, Tab, keep_in_collection},
     format::{Language, pretty_json},
     model::{ItemPath, inherited_auth, item_at_mut},
     sender::changes,
@@ -17,6 +17,7 @@ use restman_collection::{
     Body, Event, FileBody, FormParam, Item, RequestItem, RequestSpec, Url, display_value,
     script_source, set_script_source,
 };
+use restman_convert::import_curl;
 use restman_engine::Variables;
 use serde_json::{Value, json};
 
@@ -33,17 +34,27 @@ pub(crate) fn address(
     let id = Id::unique(("request", tab.id));
     let mut changed = false;
     let mut name = item.name.clone().unwrap_or_default();
-    let edit = TextEdit::singleline(&mut name)
-        .id(id.with("name"))
-        .font(FontId::proportional(16.0))
-        .background_color(Color32::TRANSPARENT)
-        .margin(vec2(2.0, 4.0))
-        .desired_width(f32::INFINITY)
-        .hint_text("Untitled request");
-    if theme::named(ui.add(edit), "Name").changed() {
-        item.name = Some(name);
-        changed = true;
-    }
+    let row = vec2(ui.available_width(), 24.0);
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(egui::Align::Center), |ui| {
+        if ui
+            .button("Code")
+            .on_hover_text("The request as cURL, JavaScript or Python")
+            .clicked()
+        {
+            commands.push(Command::ShowCode);
+        }
+        let edit = TextEdit::singleline(&mut name)
+            .id(id.with("name"))
+            .font(FontId::proportional(16.0))
+            .background_color(Color32::TRANSPARENT)
+            .margin(vec2(2.0, 4.0))
+            .desired_width(f32::INFINITY)
+            .hint_text("Untitled request");
+        if theme::named(ui.add(edit), "Name").changed() {
+            item.name = Some(name);
+            changed = true;
+        }
+    });
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         let height = 30.0;
@@ -90,13 +101,31 @@ pub(crate) fn address(
                     .id(id.with("url"))
                     .font(font)
                     .margin(vec2(8.0, 7.0))
-                    .hint_text(RichText::new("https://… or {{base}}/path").color(theme::FAINT))
+                    .hint_text(
+                        RichText::new("https://… or {{base}}/path, or paste a cURL command")
+                            .color(theme::FAINT),
+                    )
                     .layouter(&mut layouter),
             );
             let field = theme::named(field, "URL");
             if field.changed() {
-                url.set_text(&text);
-                item.request.full_mut().url = Some(url);
+                // The field drops line breaks; look at what was pasted.
+                let pasted = ui.input(|input| {
+                    input.events.iter().find_map(|event| match event {
+                        egui::Event::Paste(text) => import_curl(text).ok(),
+                        _ => None,
+                    })
+                });
+                match pasted.filter(|_| url.edit_text().is_empty()) {
+                    Some(imported) => {
+                        item.request = imported.item.request;
+                        item.extra.extend(imported.item.extra);
+                    }
+                    None => {
+                        url.set_text(&text);
+                        item.request.full_mut().url = Some(url);
+                    }
+                }
                 changed = true;
             }
             let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
@@ -114,16 +143,13 @@ pub(crate) fn address(
 pub(crate) fn sections(
     ui: &mut Ui,
     tab: &mut Tab,
-    path: &ItemPath,
-    open: &mut OpenCollection,
+    item: &mut RequestItem,
+    inherited: &str,
     variables: &Variables,
     commands: &mut Vec<Command>,
 ) -> bool {
-    let inherited = inherited_text(open, path);
-    let Some(Item::Request(item)) = item_at_mut(&mut open.file.document.content.item, path) else {
-        return false;
-    };
     let id = Id::unique(("request", tab.id));
+    let subject = tab.subject.clone();
     fields::sections(ui, &mut tab.section, &headings(item), theme::GOOD);
     ui.add_space(8.0);
     match tab.section {
@@ -133,7 +159,7 @@ pub(crate) fn sections(
                 RequestSpec::Full(request) => request.auth.clone(),
                 RequestSpec::Url(_) => None,
             };
-            let inherited = Some(inherited.as_str());
+            let inherited = Some(inherited);
             let changed = fields::auth(ui, id.with("auth"), &mut auth, inherited, variables);
             if changed {
                 item.request.full_mut().auth = auth;
@@ -160,13 +186,13 @@ pub(crate) fn sections(
                     id,
                     &method,
                     &mut request.body,
-                    path,
+                    &subject,
                     variables,
                     commands,
                 ),
                 RequestSpec::Url(_) => {
                     let mut new = None;
-                    let changed = body(ui, id, &method, &mut new, path, variables, commands);
+                    let changed = body(ui, id, &method, &mut new, &subject, variables, commands);
                     if changed {
                         item.request.full_mut().body = new;
                     }
@@ -267,7 +293,7 @@ fn scrolled(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> bool) -> bool {
         .inner
 }
 
-fn inherited_text(open: &OpenCollection, path: &[usize]) -> String {
+pub(crate) fn inherited_text(open: &OpenCollection, path: &[usize]) -> String {
     match inherited_auth(open.content(), path) {
         Some((name, auth)) => {
             format!(
@@ -393,7 +419,7 @@ fn body(
     id: Id,
     method: &str,
     body: &mut Option<Body>,
-    path: &ItemPath,
+    subject: &Subject,
     variables: &Variables,
     commands: &mut Vec<Command>,
 ) -> bool {
@@ -476,7 +502,7 @@ fn body(
         "formdata" => scrolled(ui, |ui| {
             let table = Table::new(id.with("formdata"), variables);
             table.show(ui, &mut body.formdata, 140.0, |ui, index, field| {
-                form_field(ui, index, field, path, commands)
+                form_field(ui, index, field, subject, commands)
             })
         }),
         "file" => {
@@ -487,8 +513,9 @@ fn body(
             };
             ui.horizontal(|ui| {
                 if ui.button("Choose file…").clicked() {
-                    let path = path.clone();
-                    commands.push(Command::ChooseBodyFile { path, field: None });
+                    let subject = subject.clone();
+                    let field = None;
+                    commands.push(Command::ChooseBodyFile { subject, field });
                 }
                 ui.monospace(chosen.unwrap_or("No file chosen"));
             });
@@ -522,7 +549,7 @@ fn form_field(
     ui: &mut Ui,
     index: usize,
     field: &mut FormParam,
-    path: &ItemPath,
+    subject: &Subject,
     commands: &mut Vec<Command>,
 ) -> bool {
     let mut changed = false;
@@ -541,8 +568,8 @@ fn form_field(
     theme::named(combo.response, "Kind");
     if is_file && ui.button("Choose…").clicked() {
         let field = Some(index);
-        let path = path.clone();
-        commands.push(Command::ChooseBodyFile { path, field });
+        let subject = subject.clone();
+        commands.push(Command::ChooseBodyFile { subject, field });
     }
     changed
 }

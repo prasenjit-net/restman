@@ -2,24 +2,31 @@ use crate::{
     Client, ClientOptions, CookieJar, PrepareError, PreparedRequest, Response, Scope, SendError,
     Step, UnknownFolder, Variables, cookies, plan, prepare,
     scripts::{self, ScriptHost},
+    step_for,
 };
 use restman_collection::{Collection, RequestItem};
 use restman_sandbox::{Assertion, Sandbox, SandboxError, Script, ScriptFailure};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     path::PathBuf,
+    ptr,
     time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
     pub client: ClientOptions,
+    /// Cookies to start with; new ones are added to the same jar.
+    pub cookies: CookieJar,
     /// None runs once, or once per data row.
     pub iterations: Option<usize>,
     /// Variables for each iteration; the last row serves any further ones.
     pub data: Vec<Scope>,
     /// Names or ids of folders and requests to run; empty runs everything.
     pub folders: Vec<String>,
+    /// Positions in [`Collection::requests`] to run; None runs all of them.
+    pub requests: Option<HashSet<usize>>,
     /// Stop after the first request with a failure.
     pub bail: bool,
     /// Pause between requests.
@@ -34,9 +41,11 @@ impl Default for RunOptions {
     fn default() -> Self {
         Self {
             client: ClientOptions::default(),
+            cookies: CookieJar::default(),
             iterations: None,
             data: Vec::new(),
             folders: Vec::new(),
+            requests: None,
             bail: false,
             delay: Duration::ZERO,
             script_timeout: Some(Duration::from_secs(60)),
@@ -137,7 +146,17 @@ pub async fn run(
     options: &RunOptions,
     mut report: impl FnMut(Event),
 ) -> Result<Summary, RunError> {
-    let steps = plan(collection, &options.folders)?;
+    let mut steps = plan(collection, &options.folders)?;
+    if let Some(wanted) = &options.requests {
+        let items = collection.requests();
+        steps.retain(|step| {
+            wanted.iter().any(|&index| {
+                items
+                    .get(index)
+                    .is_some_and(|item| ptr::eq(*item, step.item))
+            })
+        });
+    }
     let iterations = options.iterations.unwrap_or(options.data.len().max(1));
     let started = Instant::now();
     let mut run = Run {
@@ -145,7 +164,7 @@ pub async fn run(
         iterations,
         variables,
         options,
-        client: Client::new(options.client.clone()),
+        client: Client::with_cookies(options.client.clone(), options.cookies.clone()),
         sandbox: None,
         summary: Summary::default(),
         report: &mut report,
@@ -193,13 +212,9 @@ pub async fn send(
     item: &RequestItem,
     variables: &mut Variables,
     options: &RunOptions,
-    cookies: CookieJar,
     mut report: impl FnMut(Event),
 ) -> Result<Summary, RunError> {
-    let steps = plan(collection, &[])?;
-    let step = steps
-        .iter()
-        .find(|step| std::ptr::eq(step.item, item))
+    let step = &step_for(collection, item)
         .ok_or_else(|| UnknownFolder(item.name.clone().unwrap_or_default()))?;
     let started = Instant::now();
     let mut run = Run {
@@ -207,7 +222,7 @@ pub async fn send(
         iterations: 1,
         variables,
         options,
-        client: Client::with_cookies(options.client.clone(), cookies),
+        client: Client::with_cookies(options.client.clone(), options.cookies.clone()),
         sandbox: None,
         summary: Summary {
             iterations: 1,

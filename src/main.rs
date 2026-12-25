@@ -3,12 +3,15 @@ mod bootstrap;
 mod cli;
 mod files;
 mod format;
+mod history;
 mod model;
 mod platform;
 mod report;
+mod run;
 mod runner;
 mod sender;
 mod ui;
+mod workspace;
 
 use clap::Parser;
 use std::process::ExitCode;

@@ -5,7 +5,7 @@ use crate::{
     variables::unresolved,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use restman_collection::{RequestSpec, Url};
+use restman_collection::{Body, RequestSpec, Url};
 use std::{
     collections::BTreeSet,
     io,
@@ -68,19 +68,19 @@ impl PreparedRequest {
     }
 }
 
-/// Turn a request into what goes on the wire. Relative file paths in the body
-/// are looked up in `working_dir`.
-pub fn prepare(
-    step: &Step,
-    variables: &Variables,
-    working_dir: &Path,
-) -> Result<PreparedRequest, PrepareError> {
+/// Method, address and headers with variables resolved and auth applied.
+pub(crate) struct Head {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) headers: Vec<Header>,
+}
+
+pub(crate) fn head(step: &Step, variables: &Variables) -> Result<Head, PrepareError> {
     let method = variables
         .resolve(step.item.request.method())
         .to_ascii_uppercase();
     let mut headers = Vec::new();
-    let mut encoded = None;
-    let mut url = match &step.item.request {
+    let url = match &step.item.request {
         RequestSpec::Url(url) => url.clone(),
         RequestSpec::Full(request) => {
             for header in request
@@ -91,16 +91,9 @@ pub fn prepare(
             {
                 let name = variables.resolve(header.key());
                 if !name.trim().is_empty() {
-                    headers.push((
-                        name.trim().to_owned(),
-                        variables.resolve(&header.value_text()),
-                    ));
+                    let value = variables.resolve(&header.value_text());
+                    headers.push((name.trim().to_owned(), value));
                 }
-            }
-            let sends_body =
-                step.behavior.disable_body_pruning || !WITHOUT_BODY.contains(&method.as_str());
-            if let Some(body) = request.body.as_ref().filter(|_| sends_body) {
-                encoded = body::encode(body, variables, working_dir)?;
             }
             request
                 .url
@@ -109,8 +102,7 @@ pub fn prepare(
                 .unwrap_or_default()
         }
     };
-    url = variables.resolve(url.trim());
-
+    let mut url = variables.resolve(url.trim());
     match credential(step.auth, variables)? {
         Credential::None => {}
         Credential::Header((name, value)) => {
@@ -119,7 +111,38 @@ pub fn prepare(
         }
         Credential::Query(name, value) => url = with_query_param(&url, &name, &value),
     }
+    Ok(Head {
+        method,
+        url,
+        headers,
+    })
+}
 
+/// The body, unless the method goes without one.
+pub(crate) fn body_of<'a>(step: &Step<'a>, method: &str) -> Option<&'a Body> {
+    let RequestSpec::Full(request) = &step.item.request else {
+        return None;
+    };
+    let sends = step.behavior.disable_body_pruning || !WITHOUT_BODY.contains(&method);
+    request.body.as_ref().filter(|_| sends)
+}
+
+/// Turn a request into what goes on the wire. Relative file paths in the body
+/// are looked up in `working_dir`.
+pub fn prepare(
+    step: &Step,
+    variables: &Variables,
+    working_dir: &Path,
+) -> Result<PreparedRequest, PrepareError> {
+    let Head {
+        method,
+        url,
+        headers,
+    } = head(step, variables)?;
+    let encoded = match body_of(step, &method) {
+        Some(body) => body::encode(body, variables, working_dir)?,
+        None => None,
+    };
     let mut names = BTreeSet::new();
     unresolved(&url, &mut names);
     for (name, value) in &headers {
@@ -183,7 +206,7 @@ fn is_disabled(step: &Step, lower_case_name: &str) -> bool {
         .any(|name| name == lower_case_name)
 }
 
-fn parse_url(text: &str) -> Result<url::Url, PrepareError> {
+pub(crate) fn parse_url(text: &str) -> Result<url::Url, PrepareError> {
     if text.is_empty() {
         return Err(PrepareError::NoUrl);
     }

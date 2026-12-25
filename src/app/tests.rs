@@ -459,3 +459,228 @@ fn requests_are_reordered_by_dragging() {
     assert_eq!(names(&items), ["C", "F"]);
     assert_eq!(names(&items[1]["item"]), ["A"]);
 }
+
+fn run_finished(harness: &mut Harness<'_, RestmanApp>) {
+    let started = Instant::now();
+    while matches!(harness.state().runner.state, State::Running(_)) {
+        assert!(started.elapsed() < Duration::from_secs(20), "still running");
+        std::thread::sleep(Duration::from_millis(10));
+        harness.step();
+    }
+    harness.run();
+}
+
+fn focus_url(harness: &mut Harness<'_, RestmanApp>) {
+    let app = harness.state();
+    let id = egui::Id::unique(("request", app.tabs[app.active].id)).with("url");
+    harness.ctx.memory_mut(|memory| memory.request_focus(id));
+    harness.run_steps(2);
+}
+
+#[test]
+fn curl_commands_are_imported_and_exported() {
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([{"name": "F", "item": [{"name": "A", "request": "http://h/a"}]}]);
+    let path = project(directory.path(), "http://h", items);
+    let mut harness = opened(&path);
+    click(&mut harness, "F");
+    click(&mut harness, "A");
+    let ctx = harness.ctx.clone();
+    harness.state_mut().apply(Command::AskImport, &ctx);
+    harness.run_steps(3);
+    let command = "curl 'http://h/new?x=1' \\\n -H 'X-A: 1' --proxy p --json '{\"a\":1}'";
+    harness.event(egui::Event::Paste(command.into()));
+    harness.run_steps(3);
+    screenshot(&mut harness, "import");
+    click(&mut harness, "Import");
+    let app = harness.state();
+    assert_eq!(app.tabs[app.active].subject, Subject::Item(vec![0, 1]));
+    assert!(app.error.as_ref().unwrap().contains("--proxy"));
+    let top = harness.get_by_label("Send").rect().top();
+    assert!(top < 200.0, "the message pushes the request away: {top}");
+
+    click(&mut harness, "Code");
+    screenshot(&mut harness, "code");
+    let Some(Dialog::Code { text, .. }) = &harness.state().dialog else {
+        panic!("no code shown")
+    };
+    assert!(text.contains("--data-raw '{\"a\":1}'"), "{text}");
+    click(&mut harness, "Python");
+    harness.get_by_label("Copy").click();
+    harness.run_steps(3);
+    assert!(harness.state().dialog.is_none());
+
+    // Pasted into an empty address, a command fills in the whole request.
+    command_key_n_then_paste(&mut harness, command);
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    assert_eq!(item.request.method(), "POST");
+    assert_eq!(item.request.url(), "http://h/new?x=1");
+}
+
+fn command_key_n_then_paste(harness: &mut Harness<'_, RestmanApp>, text: &str) {
+    command(harness, Key::N);
+    focus_url(harness);
+    harness.event(egui::Event::Paste(text.into()));
+    harness.run_steps(3);
+}
+
+#[test]
+fn history_reopens_requests_as_they_were() {
+    let server = Server::accepting();
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([{"name": "F", "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "t"}]},
+        "item": [{"name": "A", "request": "{{base}}/a"}]}]);
+    let path = project(directory.path(), &server.url(), items);
+    let data = directory.path().join("data");
+    let restored =
+        |path: Option<PathBuf>| window(RestmanApp::restored(Storage::new(data.clone()), path));
+    let mut harness = restored(Some(path.clone()));
+    click(&mut harness, "F");
+    click(&mut harness, "A");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    drop(harness);
+
+    // The next session has the same collection and history.
+    let mut harness = restored(None);
+    assert_eq!(
+        harness.state().collection.as_ref().unwrap().file.path,
+        Some(path.clone())
+    );
+    click(&mut harness, "History");
+    screenshot(&mut harness, "history");
+    click(&mut harness, "{{base}}/a");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    let received = server.received();
+    assert_eq!(received[1].header("authorization"), Some("Bearer t"));
+    assert!(harness.state().dirty_files().is_empty());
+    assert_eq!(harness.state().history.entries.len(), 2);
+
+    // Once edited, closing it asks; saving puts it into the collection.
+    focus_url(&mut harness);
+    harness.event(egui::Event::Text("x".into()));
+    harness.run_steps(2);
+    command(&mut harness, Key::W);
+    harness.get_by_label("Save your changes?");
+    click(&mut harness, "Cancel");
+    command(&mut harness, Key::S);
+    let app = harness.state();
+    assert_eq!(app.tabs[0].subject, Subject::Item(vec![1]));
+    assert!(app.drafts.is_empty());
+    assert_eq!(app.dirty_files().len(), 1);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(data.join("history.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "history may hold credentials");
+    }
+}
+
+#[test]
+fn a_request_needs_no_collection() {
+    let server = Server::accepting();
+    let mut harness = window(RestmanApp::default());
+    command(&mut harness, Key::N);
+    focus_url(&mut harness);
+    harness.event(egui::Event::Text(format!("{}/quick", server.url())));
+    harness.run_steps(2);
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    assert_eq!(server.received()[0].target, "/quick");
+    assert!(harness.state().collection.is_none());
+}
+
+#[test]
+fn folders_run_with_data_and_results_can_be_inspected() {
+    let server = Server::start(|request| match request.target.as_str() {
+        "/x/2" => Reply::new("500 Internal Server Error", "broken"),
+        _ => Reply::new("200 OK", "fine"),
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let test = "pm.test('works', () => pm.response.to.have.status(200)); console.log('row ' + pm.iterationData.get('n')); \
+                pm.collectionVariables.set('last', pm.iterationData.get('n'));";
+    let items = json!([
+        {"name": "Outside", "request": "{{base}}/outside"},
+        {"name": "Suite", "item": [
+            {"name": "X", "request": "{{base}}/x/{{n}}", "event": [script("test", test)]},
+            {"name": "Left out", "request": "{{base}}/left-out"},
+            {"name": "Y", "request": "{{base}}/y"}]}
+    ]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    let ctx = harness.ctx.clone();
+    let data = directory.path().join("rows.csv");
+    fs::write(&data, "n\n1\n2\n3\n").unwrap();
+    let app = harness.state_mut();
+    app.apply(Command::SetUpRun(vec![1]), &ctx);
+    app.runner.load_data(data).unwrap();
+    harness.run();
+    click(&mut harness, "Left out");
+    screenshot(&mut harness, "run-setup");
+    click(&mut harness, "Run 2 requests");
+    run_finished(&mut harness);
+    let targets: Vec<_> = server
+        .received()
+        .iter()
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(targets, ["/x/1", "/y", "/x/2", "/y", "/x/3", "/y"]);
+    harness.get_by_label("1 failure");
+    click(&mut harness, "Failed");
+    click(&mut harness, "Suite / X");
+    harness.get_by_label("500 Internal Server Error");
+    click(&mut harness, "Console");
+    screenshot(&mut harness, "run-results");
+    let app = harness.state();
+    assert!(app.console.iter().any(|entry| entry.line.text == "row 2"));
+    harness.get_by_label("Show or hide the console").click();
+    harness.run_steps(3);
+    screenshot(&mut harness, "console");
+    let app = harness.state();
+    assert_eq!(
+        app.collection.as_ref().unwrap().session["last"],
+        Some(json!(3))
+    );
+    let finished = app.runner.results().unwrap().finished.as_ref().unwrap();
+    assert_eq!(finished.summary.failures(), 1);
+    assert!(
+        finished
+            .report
+            .junit(&finished.summary)
+            .contains("iteration 3")
+    );
+}
+
+#[test]
+fn a_stopped_run_keeps_its_results() {
+    let server = Server::start(|_| {
+        std::thread::sleep(Duration::from_millis(30));
+        Reply::new("200 OK", "")
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([{"name": "A", "request": "{{base}}/"}]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    let ctx = harness.ctx.clone();
+    let app = harness.state_mut();
+    app.apply(Command::SetUpRun(vec![]), &ctx);
+    app.runner.iterations = 1000;
+    app.apply(Command::StartRun, &ctx);
+    let started = Instant::now();
+    while harness.state().runner.results().unwrap().executions.len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        harness.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    click(&mut harness, "Stop");
+    harness.get_by_label("The run was stopped.");
+    let count = server.received().len();
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(server.received().len() <= count + 1, "requests went on");
+    assert!(harness.state().runner.results().unwrap().finished.is_none());
+}

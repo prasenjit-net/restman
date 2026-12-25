@@ -2,7 +2,7 @@
 
 A native API client for Postman v2.1 collections, built with Rust and egui.
 
-Early development. The app opens, edits, sends and saves collections, and
+Early development. The app opens, edits, sends, runs and saves collections, and
 `restman run` runs them from the command line, scripts and tests included. See
 [PLAN.md](PLAN.md) for what comes next.
 
@@ -25,6 +25,18 @@ make help      # everything else
   files unless you choose Keep in the environment or collection editor.
 - Clicking a request opens a preview, which the next click replaces. Editing,
   sending or double-clicking keeps it open.
+- File > Run collection, or Run folder in a folder's menu, sends many requests in
+  order, optionally once per row of a data file. Results can be exported as JSON
+  or JUnit.
+- Paste a cURL command into an empty address, or use File > Import cURL. Code
+  turns a request into cURL, JavaScript or Python.
+- Requests outside a collection stay in their tab until you save them, which adds
+  them to the collection.
+- The files you had open are reopened at the next start.
+- History keeps the last 200 requests you sent, as they were, including any
+  credentials typed into them. It is stored unencrypted in a file only your user
+  account can read: `~/Library/Application Support/Restman` on macOS,
+  `%APPDATA%\Restman` on Windows, `~/.local/share/restman` on Linux.
 - Files named in request bodies are looked up next to the collection file.
 
 | Shortcut (Ctrl on Windows and Linux) | |
@@ -41,6 +53,7 @@ make help      # everything else
 | `crates/collection` | Collection and environment model; writes files back without losing data |
 | `crates/engine` | Variables, auth, bodies, HTTP and the collection run loop |
 | `crates/sandbox` | Runs scripts with Postman's own sandbox in QuickJS |
+| `crates/convert` | cURL import and code generation |
 | `crates/store` | Loading and atomic saving |
 | `crates/test-server` | Recording HTTP server used by tests |
 | `src` | Desktop app and command line |

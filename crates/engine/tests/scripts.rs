@@ -222,8 +222,11 @@ async fn single_sends_share_cookies_and_inherit_scripts() {
     };
     let items = suite.requests();
     for item in [items[1], items[0]] {
-        let options = RunOptions::default();
-        let summary = send(&suite, item, &mut variables, &options, jar.clone(), |_| {}).await;
+        let options = RunOptions {
+            cookies: jar.clone(),
+            ..Default::default()
+        };
+        let summary = send(&suite, item, &mut variables, &options, |_| {}).await;
         assert_eq!(summary.unwrap().failures(), 0);
     }
     assert_eq!(variables.environment["seen"], json!("Same"));

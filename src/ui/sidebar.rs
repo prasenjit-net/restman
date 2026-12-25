@@ -1,7 +1,7 @@
 //! The collection tree.
-use super::theme;
+use super::{fields, theme};
 use crate::{
-    app::{Command, OpenCollection, RestmanApp, Subject},
+    app::{Command, OpenCollection, RestmanApp, SidebarView, Subject},
     model::{ItemPath, RowKind, TreeRow, drop_target, tree_rows},
 };
 use eframe::egui::{
@@ -28,14 +28,80 @@ pub(crate) fn show(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
             });
         },
     );
+    view_switch(ui, app, commands);
+    if app.sidebar == SidebarView::History {
+        history(ui, app, commands);
+        return;
+    }
     let Some(open) = &app.collection else {
         return;
     };
     let selected = app.tab().and_then(|tab| match &tab.subject {
         Subject::Item(path) => Some(path),
-        Subject::Environment(_) => None,
+        _ => None,
     });
     tree(ui, open, selected, commands);
+}
+
+fn view_switch(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
+    let mut view = app.sidebar;
+    let views = [
+        (SidebarView::Collection, "Collection", String::new()),
+        (SidebarView::History, "History", String::new()),
+    ];
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        fields::sections(ui, &mut view, &views, theme::MUTED);
+    });
+    if view != app.sidebar {
+        commands.push(Command::ShowSidebar(view));
+    }
+    ui.add_space(4.0);
+}
+
+/// Requests sent before, newest first.
+fn history(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
+    let entries = &app.history.entries;
+    if entries.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.weak("Requests you send are listed here.");
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        if ui.button("Clear history").clicked() {
+            commands.push(Command::ClearHistory);
+        }
+    });
+    ui.add_space(4.0);
+    ScrollArea::vertical()
+        .id_salt("history")
+        .auto_shrink(false)
+        .show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
+            for index in range {
+                let index = entries.len() - 1 - index;
+                let entry = &entries[index];
+                let (address, method) = (entry.address(), entry.item.request.method());
+                let row = TreeRow {
+                    path: vec![index],
+                    name: &address,
+                    kind: RowKind::Request { method },
+                };
+                let response = tree_row(ui, &row, false);
+                let outcome = match entry.status {
+                    Some(status) => format!("{status} in {} ms", entry.milliseconds),
+                    None => "no response".into(),
+                };
+                if response.clicked() || response.double_clicked() {
+                    let preview = !response.double_clicked();
+                    commands.push(Command::OpenHistory { index, preview });
+                }
+                let name = entry.item.name.as_deref().unwrap_or_default();
+                response.on_hover_text(format!("{name}\n{} · {outcome}", entry.time()));
+            }
+        });
 }
 
 fn title(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
@@ -78,6 +144,9 @@ fn file_menu(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
     item(ui, true, "New collection", Command::NewCollection);
     item(ui, true, "Open collection…", Command::ChooseCollection);
     item(ui, true, "Open environment…", Command::ChooseEnvironment);
+    item(ui, true, "Import cURL…", Command::AskImport);
+    let run = Command::SetUpRun(ItemPath::new());
+    item(ui, app.collection.is_some(), "Run collection…", run);
     ui.separator();
     let can_save = app.active_file().is_some();
     item(ui, can_save, "Save", Command::Save);
@@ -97,6 +166,10 @@ fn add_menu(ui: &mut Ui, parent: &ItemPath, commands: &mut Vec<Command>) {
 fn row_menu(ui: &mut Ui, row: &TreeRow, commands: &mut Vec<Command>) {
     if let RowKind::Folder { .. } = row.kind {
         add_menu(ui, &row.path, commands);
+        if ui.button("Run folder…").clicked() {
+            commands.push(Command::SetUpRun(row.path.clone()));
+            ui.close();
+        }
         if ui.button("Auth and scripts").clicked() {
             commands.push(Command::Show {
                 subject: Subject::Item(row.path.clone()),
