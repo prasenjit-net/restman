@@ -1,0 +1,325 @@
+{
+	"info": {
+		"_postman_id": "cc5fe654-6bce-453d-b330-aaddc78ffd32",
+		"name": "JSONPlaceholder",
+		"description": "Requests to JSONPlaceholder, a public test service. Needs internet access.",
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+	},
+	"item": [
+		{
+			"name": "List posts of a user",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));",
+							"const body = pm.response.json();",
+							"pm.test('ten posts, all by the user', () => {\n    pm.expect(body).to.have.lengthOf(10);\n    body.forEach(post => pm.expect(String(post.userId)).to.equal(pm.variables.get('userId')));\n});",
+							"pm.collectionVariables.set('postId', body[0].id);"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts?userId={{userId}}",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts"
+					],
+					"query": [
+						{
+							"key": "userId",
+							"value": "{{userId}}"
+						}
+					]
+				},
+				"description": "Stores the first post's id for the requests after it."
+			},
+			"response": []
+		},
+		{
+			"name": "Get post",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));",
+							"const body = pm.response.json();",
+							"pm.test('is the stored post', () => pm.expect(body.id).to.equal(Number(pm.variables.get('postId'))));",
+							"pm.test('has a title', () => pm.expect(body.title).to.be.a('string').and.not.empty);"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts/:id",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts",
+						":id"
+					],
+					"variable": [
+						{
+							"key": "id",
+							"value": "{{postId}}"
+						}
+					]
+				},
+				"description": "Uses a path variable."
+			},
+			"response": []
+		},
+		{
+			"name": "Comments of a post",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));",
+							"const body = pm.response.json();",
+							"pm.test('comments have an email', () => body.forEach(comment => pm.expect(comment.email).to.include('@')));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{jsonplaceholder}}/comments?postId={{postId}}",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"comments"
+					],
+					"query": [
+						{
+							"key": "postId",
+							"value": "{{postId}}"
+						}
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "Create post",
+			"event": [
+				{
+					"listen": "prerequest",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.variables.set('title', 'Written by ' + pm.info.requestName);"
+						]
+					}
+				},
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 201', () => pm.response.to.have.status(201));",
+							"const body = pm.response.json();",
+							"pm.test('returns what was sent', () => pm.expect(body).to.include({ title: pm.variables.get('title'), userId: 1 }));",
+							"pm.test('has a new id', () => pm.expect(body.id).to.equal(101));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "POST",
+				"header": [],
+				"body": {
+					"mode": "raw",
+					"raw": "{\n  \"title\": \"{{title}}\",\n  \"body\": \"Hello\",\n  \"userId\": 1\n}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts"
+					]
+				},
+				"description": "JSONPlaceholder answers as if it had stored the post, but keeps nothing."
+			},
+			"response": []
+		},
+		{
+			"name": "Replace post",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));",
+							"const body = pm.response.json();",
+							"pm.test('has the new title', () => pm.expect(body.title).to.equal('Replaced'));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "PUT",
+				"header": [],
+				"body": {
+					"mode": "raw",
+					"raw": "{\n  \"id\": 1,\n  \"title\": \"Replaced\",\n  \"body\": \"New text\",\n  \"userId\": 1\n}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts/1",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts",
+						"1"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "Change title",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));",
+							"const body = pm.response.json();",
+							"pm.test('changes only the title', () => {\n    pm.expect(body.title).to.equal('Changed');\n    pm.expect(body.body).to.be.a('string').and.not.empty;\n});"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "PATCH",
+				"header": [],
+				"body": {
+					"mode": "raw",
+					"raw": "{\n  \"title\": \"Changed\"\n}",
+					"options": {
+						"raw": {
+							"language": "json"
+						}
+					}
+				},
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts/1",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts",
+						"1"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "Delete post",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 200', () => pm.response.to.have.status(200));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "DELETE",
+				"header": [],
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts/1",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts",
+						"1"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "Missing post",
+			"event": [
+				{
+					"listen": "test",
+					"script": {
+						"type": "text/javascript",
+						"exec": [
+							"pm.test('status is 404', () => pm.response.to.have.status(404));"
+						]
+					}
+				}
+			],
+			"request": {
+				"method": "GET",
+				"header": [],
+				"url": {
+					"raw": "{{jsonplaceholder}}/posts/0",
+					"host": [
+						"{{jsonplaceholder}}"
+					],
+					"path": [
+						"posts",
+						"0"
+					]
+				}
+			},
+			"response": []
+		}
+	],
+	"variable": [
+		{
+			"key": "jsonplaceholder",
+			"value": "https://jsonplaceholder.typicode.com"
+		},
+		{
+			"key": "userId",
+			"value": "1"
+		},
+		{
+			"key": "postId",
+			"value": "1"
+		}
+	]
+}
