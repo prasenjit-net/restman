@@ -95,8 +95,9 @@ pub(crate) fn unresolved(text: &str, names: &mut BTreeSet<String>) {
     }
 }
 
-/// Byte ranges matching Postman's `{{([^{}]*?)}}`.
-fn references(text: &str) -> Vec<(usize, usize)> {
+/// Byte ranges of the `{{references}}` in a text, braces included; the same as
+/// Postman's `{{([^{}]*?)}}`.
+pub fn references(text: &str) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     let mut from = 0;
     while let Some(offset) = text[from..].find("{{") {

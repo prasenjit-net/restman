@@ -1,7 +1,61 @@
 //! Cookies as Postman's sandbox sees them: a tough-cookie store.
 use cookie_store::{Cookie, CookieDomain, CookieExpiration, CookieStore};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use time::format_description::well_known::Rfc3339;
+
+/// Cookies shared between clients. Copies refer to the same jar.
+#[derive(Clone, Default)]
+pub struct CookieJar(Arc<Mutex<CookieStore>>);
+
+/// A cookie for display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    /// None ends with the session.
+    pub expires: Option<String>,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+impl CookieJar {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, CookieStore> {
+        // A panic elsewhere leaves the store itself usable.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The cookies a request to this URL would send.
+    pub fn matching(&self, url: &url::Url) -> Vec<StoredCookie> {
+        self.lock()
+            .matches(url)
+            .into_iter()
+            .map(|cookie| StoredCookie {
+                name: cookie.name().into(),
+                value: cookie.value().into(),
+                domain: domain(cookie),
+                path: cookie.path.to_string(),
+                expires: expiry(cookie),
+                secure: cookie.secure() == Some(true),
+                http_only: cookie.http_only() == Some(true),
+            })
+            .collect()
+    }
+
+    pub fn remove(&self, cookie: &StoredCookie) {
+        self.lock()
+            .remove(&cookie.domain, &cookie.path, &cookie.name);
+    }
+}
+
+fn expiry(cookie: &Cookie) -> Option<String> {
+    match &cookie.expires {
+        CookieExpiration::AtUtc(at) => at.format(&Rfc3339).ok(),
+        CookieExpiration::SessionEnd => None,
+    }
+}
 
 /// The cookies that apply to a URL, for `pm.cookies`.
 pub(crate) fn for_url(store: &CookieStore, url: &url::Url) -> Value {
@@ -106,16 +160,12 @@ fn covers(cookie_path: &str, path: &str) -> bool {
 }
 
 fn to_json(cookie: &Cookie) -> Value {
-    let expires = match &cookie.expires {
-        CookieExpiration::AtUtc(at) => at.format(&Rfc3339).ok(),
-        CookieExpiration::SessionEnd => None,
-    };
     json!({
         "key": cookie.name(),
         "value": cookie.value(),
         "domain": domain(cookie),
         "path": &*cookie.path,
-        "expires": expires.unwrap_or_else(|| "Infinity".into()),
+        "expires": expiry(cookie).unwrap_or_else(|| "Infinity".into()),
         "secure": cookie.secure() == Some(true),
         "httpOnly": cookie.http_only() == Some(true),
         "hostOnly": matches!(cookie.domain, CookieDomain::HostOnly(_)),

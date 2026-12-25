@@ -1,10 +1,13 @@
 mod app;
 mod bootstrap;
 mod cli;
+mod files;
+mod format;
 mod model;
 mod platform;
 mod report;
 mod runner;
+mod sender;
 mod ui;
 
 use clap::Parser;

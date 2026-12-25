@@ -56,7 +56,7 @@ cookies, compression, timeouts, TLS, and `restman run`.
 - Reports: terminal, JSON and JUnit. Failed tests fail the run.
 - *Done when* results match Newman's on the same collections.
 
-### 4. App: sending requests
+### 4. App: sending requests — done
 
 - Request tabs with editors for parameters, headers, auth, body and scripts.
 - Response viewer: body, headers, cookies, tests, timings.

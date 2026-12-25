@@ -1,11 +1,10 @@
 use crate::{
-    Behavior, PreparedRequest,
+    Behavior, CookieJar, PreparedRequest,
     connect::{Tls, open},
     decode::decode,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
-use cookie_store::CookieStore;
 use http_body_util::{BodyExt, Full};
 use hyper::{
     HeaderMap, Method, Request,
@@ -107,7 +106,7 @@ pub enum SendError {
 #[derive(Default)]
 pub struct Client {
     options: ClientOptions,
-    pub(crate) cookies: CookieStore,
+    pub(crate) cookies: CookieJar,
     tls: Tls,
 }
 
@@ -116,6 +115,14 @@ impl Client {
         Self {
             options,
             ..Self::default()
+        }
+    }
+
+    /// A client that shares its cookies with everyone holding the jar.
+    pub fn with_cookies(options: ClientOptions, cookies: CookieJar) -> Self {
+        Self {
+            cookies,
+            ..Self::new(options)
         }
     }
 
@@ -195,9 +202,10 @@ impl Client {
         timings.download = started.elapsed();
 
         if !behavior.disable_cookies {
+            let mut store = self.cookies.lock();
             for cookie in parts.headers.get_all("set-cookie") {
                 // Unparsable or foreign-domain cookies are ignored, as in browsers.
-                let _ = self.cookies.parse(&text(cookie), &request.url);
+                let _ = store.parse(&text(cookie), &request.url);
             }
         }
         let headers: Vec<_> = parts
@@ -272,6 +280,7 @@ impl Client {
             let mut cookies: Vec<_> = headers.get_all("cookie").iter().map(text).collect();
             cookies.extend(
                 self.cookies
+                    .lock()
                     .get_request_values(url)
                     .map(|(name, value)| format!("{name}={value}")),
             );

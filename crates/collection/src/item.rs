@@ -193,6 +193,24 @@ impl<'de> Deserialize<'de> for RequestSpec {
     }
 }
 
+impl RequestSpec {
+    /// The request with all its fields, for editing.
+    pub fn full_mut(&mut self) -> &mut Request {
+        if let Self::Url(url) = self {
+            let request = Request {
+                method: Some("GET".into()),
+                url: Some(Url::Raw(std::mem::take(url))),
+                ..Request::default()
+            };
+            *self = Self::Full(Box::new(request));
+        }
+        match self {
+            Self::Full(request) => request,
+            Self::Url(_) => unreachable!("converted above"),
+        }
+    }
+}
+
 impl Default for RequestSpec {
     fn default() -> Self {
         Self::Full(Box::default())
@@ -287,11 +305,84 @@ pub struct Script {
     pub extra: Extra,
 }
 
+/// The source of the script for `prerequest` or `test`.
+pub fn script_source(events: &[Event], listen: &str) -> String {
+    events
+        .iter()
+        .find(|event| event.listen == listen)
+        .and_then(|event| event.script.as_ref())
+        .map(Script::source)
+        .unwrap_or_default()
+}
+
+/// Replace a script. An empty one is removed.
+pub fn set_script_source(events: &mut Vec<Event>, listen: &str, source: &str) {
+    let position = events.iter().position(|event| event.listen == listen);
+    if source.is_empty() {
+        if let Some(position) = position {
+            events.remove(position);
+        }
+        return;
+    }
+    let position = position.unwrap_or_else(|| {
+        let mut extra = Extra::new();
+        extra.insert("type".into(), "text/javascript".into());
+        events.push(Event {
+            listen: listen.into(),
+            script: Some(Script { exec: None, extra }),
+            disabled: false,
+            extra: Extra::new(),
+        });
+        events.len() - 1
+    });
+    let script = events[position].script.get_or_insert_default();
+    script.exec = Some(match script.exec {
+        Some(TextOrLines::Text(_)) => TextOrLines::Text(source.into()),
+        _ => TextOrLines::Lines(source.split('\n').map(str::to_owned).collect()),
+    });
+}
+
 impl Script {
     pub fn source(&self) -> String {
         self.exec
             .as_ref()
             .map(|exec| exec.joined("\n"))
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scripts_are_edited_in_place() {
+        let mut events: Vec<Event> = serde_json::from_value(json!([
+            {"listen": "test", "script": {"id": "s", "exec": ["a", "b"]}}
+        ]))
+        .unwrap();
+        assert_eq!(script_source(&events, "test"), "a\nb");
+        set_script_source(&mut events, "test", "c\n");
+        set_script_source(&mut events, "prerequest", "d");
+        assert_eq!(
+            serde_json::to_value(&events).unwrap(),
+            json!([
+                {"listen": "test", "script": {"id": "s", "exec": ["c", ""]}},
+                {"listen": "prerequest", "script": {"type": "text/javascript", "exec": ["d"]}}
+            ])
+        );
+        set_script_source(&mut events, "test", "");
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn a_plain_url_becomes_a_full_request() {
+        let mut spec = RequestSpec::Url("http://h/x".into());
+        spec.full_mut().method = Some("PUT".into());
+        assert_eq!(
+            serde_json::to_value(&spec).unwrap(),
+            json!({"method": "PUT", "url": "http://h/x"})
+        );
     }
 }

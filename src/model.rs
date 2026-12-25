@@ -1,5 +1,5 @@
 //! View state rules, with no egui and no I/O.
-use restman_collection::Item;
+use restman_collection::{Auth, Collection, Item};
 use std::collections::HashSet;
 
 /// Position of an item: its index at each level of folders.
@@ -66,6 +66,124 @@ pub(crate) fn item_at<'a>(items: &'a [Item], path: &[usize]) -> Option<&'a Item>
     }
 }
 
+pub(crate) fn item_at_mut<'a>(items: &'a mut [Item], path: &[usize]) -> Option<&'a mut Item> {
+    let (&index, rest) = path.split_first()?;
+    let item = items.get_mut(index)?;
+    match item {
+        _ if rest.is_empty() => Some(item),
+        Item::Folder(folder) => item_at_mut(&mut folder.item, rest),
+        Item::Request(_) => None,
+    }
+}
+
+/// The list a path's last index counts in.
+fn siblings<'a>(items: &'a mut Vec<Item>, path: &[usize]) -> Option<&'a mut Vec<Item>> {
+    let (_, parent) = path.split_last()?;
+    if parent.is_empty() {
+        return Some(items);
+    }
+    match item_at_mut(items, parent)? {
+        Item::Folder(folder) => Some(&mut folder.item),
+        Item::Request(_) => None,
+    }
+}
+
+/// Put an item at a path, shifting its later siblings. Returns false, changing
+/// nothing, if there is no such place.
+pub(crate) fn insert_item(items: &mut Vec<Item>, at: &[usize], item: Item) -> bool {
+    match (siblings(items, at), at.last()) {
+        (Some(list), Some(&index)) if index <= list.len() => {
+            list.insert(index, item);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn remove_item(items: &mut Vec<Item>, at: &[usize]) -> Option<Item> {
+    let list = siblings(items, at)?;
+    let index = *at.last()?;
+    (index < list.len()).then(|| list.remove(index))
+}
+
+/// Where the item at `path` is after something was inserted at `at`.
+pub(crate) fn path_after_insert(path: &[usize], at: &[usize]) -> ItemPath {
+    let mut path = path.to_vec();
+    let last = at.len() - 1;
+    if path.len() > last && path[..last] == at[..last] && path[last] >= at[last] {
+        path[last] += 1;
+    }
+    path
+}
+
+/// Where the item at `path` is after `at` was removed; None if it went too.
+pub(crate) fn path_after_remove(path: &[usize], at: &[usize]) -> Option<ItemPath> {
+    if path.starts_with(at) {
+        return None;
+    }
+    let mut path = path.to_vec();
+    let last = at.len() - 1;
+    if path.len() > last && path[..last] == at[..last] && path[last] > at[last] {
+        path[last] -= 1;
+    }
+    Some(path)
+}
+
+/// Move an item in front of whatever is at `to`. Returns its new path, or None
+/// if nothing changed, such as when moving a folder into itself.
+pub(crate) fn move_item(items: &mut Vec<Item>, from: &[usize], to: &[usize]) -> Option<ItemPath> {
+    // In front of itself is where it already is; inside itself is nowhere.
+    let target = path_after_remove(to, from)?;
+    if target == from {
+        return None;
+    }
+    let item = remove_item(items, from)?;
+    if insert_item(items, &target, item.clone()) {
+        return Some(target);
+    }
+    insert_item(items, from, item);
+    None
+}
+
+/// Where the item at `path` is after [`move_item`].
+pub(crate) fn path_after_move(path: &[usize], from: &[usize], target: &[usize]) -> ItemPath {
+    match path_after_remove(path, from) {
+        None => [target, &path[from.len()..]].concat(),
+        Some(path) => path_after_insert(&path, target),
+    }
+}
+
+/// Name and auth of the closest parent that sets any.
+pub(crate) fn inherited_auth<'a>(
+    collection: &'a Collection,
+    path: &[usize],
+) -> Option<(&'a str, &'a Auth)> {
+    (1..path.len())
+        .rev()
+        .find_map(|depth| match item_at(&collection.item, &path[..depth])? {
+            Item::Folder(folder) => Some((folder.name.as_deref()?, folder.auth.as_ref()?)),
+            Item::Request(_) => None,
+        })
+        .or_else(|| Some((collection.name(), collection.auth.as_ref()?)))
+}
+
+/// Where a dragged item lands, for a pointer at `height` (0 to 1) of a row.
+pub(crate) fn drop_target(row: &TreeRow, height: f32) -> ItemPath {
+    let mut before = row.path.clone();
+    let mut after = row.path.clone();
+    if let Some(index) = after.last_mut() {
+        *index += 1;
+    }
+    match row.kind {
+        RowKind::Folder { open, .. } if height > 0.25 && (open || height < 0.75) => {
+            before.push(0);
+            before
+        }
+        _ if height < 0.5 => before,
+        _ => after,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +219,73 @@ mod tests {
             assert_eq!(item_at(&items, &row.path).unwrap().name(), row.name);
         }
         assert!(item_at(&items, &[1, 0]).is_none());
+    }
+
+    /// Every item's path by name.
+    fn paths(items: &[Item]) -> Vec<(String, ItemPath)> {
+        fn visit(items: &[Item], parent: &[usize], out: &mut Vec<(String, ItemPath)>) {
+            for (index, item) in items.iter().enumerate() {
+                let path = [parent, &[index]].concat();
+                out.push((item.name().to_owned(), path.clone()));
+                if let Item::Folder(folder) = item {
+                    visit(&folder.item, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        visit(items, &[], &mut out);
+        out
+    }
+
+    #[test]
+    fn paths_follow_every_possible_move() {
+        let original: Vec<Item> = serde_json::from_str(
+            r#"[{"name": "a", "request": "u"},
+                {"name": "b", "item": [{"name": "c", "request": "u"},
+                    {"name": "d", "item": [{"name": "e", "request": "u"}]}, {"name": "f", "item": []}]},
+                {"name": "g", "request": "u"}]"#,
+        )
+        .unwrap();
+        let before = paths(&original);
+        // Every item's place, and the end of every list.
+        let mut targets: Vec<ItemPath> = before.iter().map(|(_, path)| path.clone()).collect();
+        targets.extend([vec![3], vec![1, 3], vec![1, 1, 1], vec![1, 2, 0]]);
+        let mut moves = 0;
+        for (name, from) in &before {
+            for to in &targets {
+                let mut items = original.clone();
+                let Some(target) = move_item(&mut items, from, to) else {
+                    assert_eq!(items, original);
+                    continue;
+                };
+                moves += 1;
+                assert_eq!(item_at(&items, &target).unwrap().name(), name);
+                assert_eq!(paths(&items).len(), before.len());
+                for (name, path) in &before {
+                    let path = path_after_move(path, from, &target);
+                    assert_eq!(
+                        item_at(&items, &path).unwrap().name(),
+                        name,
+                        "{from:?} {to:?}"
+                    );
+                }
+            }
+        }
+        assert!(moves > 30);
+    }
+
+    #[test]
+    fn auth_comes_from_the_closest_parent() {
+        let collection: Collection = serde_json::from_str(
+            r#"{"info": {"name": "C", "schema": "s"}, "auth": {"type": "basic"}, "item": [
+                {"name": "F", "auth": {"type": "bearer"}, "item": [
+                    {"name": "G", "item": [{"name": "r", "request": "u"}]}]},
+                {"name": "s", "request": "u"}]}"#,
+        )
+        .unwrap();
+        let from = |path: &[usize]| inherited_auth(&collection, path).unwrap().0;
+        assert_eq!(from(&[0, 0, 0]), "F");
+        assert_eq!(from(&[0]), "C");
+        assert_eq!(from(&[1]), "C");
     }
 }

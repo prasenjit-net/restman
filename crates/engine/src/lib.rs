@@ -19,9 +19,10 @@ mod variables;
 
 pub use behavior::Behavior;
 pub use client::{Client, ClientOptions, Redirect, Response, SendError, Timings};
+pub use cookies::{CookieJar, StoredCookie};
 pub use data::{DataError, parse_data};
 pub use plan::{Step, UnknownFolder, plan};
 pub use prepare::{PrepareError, PreparedRequest, prepare};
 pub use restman_sandbox::{Assertion, LICENSE as SANDBOX_LICENSE, ScriptFailure};
-pub use runner::{Event, Failure, RunError, RunOptions, Summary, run};
-pub use variables::{Scope, Variables};
+pub use runner::{Event, Failure, RunError, RunOptions, Summary, run, send};
+pub use variables::{Scope, Variables, references};

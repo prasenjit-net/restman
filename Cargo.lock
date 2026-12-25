@@ -3355,10 +3355,12 @@ dependencies = [
  "restman-store",
  "restman-test-server",
  "rfd",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]

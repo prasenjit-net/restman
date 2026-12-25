@@ -109,6 +109,17 @@ impl Headers {
         }
     }
 
+    /// The headers as a list to edit, converting raw text if needed.
+    pub fn list_mut(&mut self) -> &mut Vec<KeyValue> {
+        if let Self::Raw(_) = self {
+            *self = Self::List(self.to_list());
+        }
+        match self {
+            Self::List(list) => list,
+            Self::Raw(_) => unreachable!("converted above"),
+        }
+    }
+
     /// Every header, including disabled ones. A `//` prefix disables a raw line.
     pub fn to_list(&self) -> Vec<KeyValue> {
         match self {
