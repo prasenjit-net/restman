@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --package xtask --"
+
+# Windows does not come with the Visual C++ runtime. Without this, the program
+# only starts where another one has installed it.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

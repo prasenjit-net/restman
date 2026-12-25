@@ -1,6 +1,8 @@
 //! Fonts and console handling.
 use crate::ui::theme::{BOLD, MONO_BOLD};
 use eframe::egui::{Context, FontData, FontDefinitions, FontFamily};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Use the bundled fonts, then the platform's own for scripts they lack, then
 /// egui's.
@@ -53,7 +55,8 @@ pub(crate) fn configure_fonts(ctx: &Context) {
 
 /// The executable is a console program so the command-line modes can print and
 /// be waited for. Started from Explorer, Windows gives it a console of its own:
-/// drop that one, but never a terminal the user launched us from.
+/// drop that one, but never a terminal the user launched us from. Without it,
+/// nobody would see why the app cannot start, so a message box tells instead.
 #[cfg(target_os = "windows")]
 pub(crate) fn release_own_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -62,6 +65,33 @@ pub(crate) fn release_own_console() {
     unsafe {
         if GetConsoleProcessList(processes.as_mut_ptr(), processes.len() as u32) == 1 {
             FreeConsole();
+        } else {
+            return;
         }
+    }
+    RELEASED.store(true, Ordering::Relaxed);
+    let report = std::panic::take_hook();
+    let main = std::thread::current().id();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        // Work in the background reports its own failures.
+        if std::thread::current().id() == main {
+            show_failure(&panic.to_string());
+        }
+    }));
+}
+
+#[cfg(target_os = "windows")]
+static RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Tell why the app has to end, if there is no console to read it in.
+#[cfg(target_os = "windows")]
+pub(crate) fn show_failure(message: &str) {
+    if RELEASED.load(Ordering::Relaxed) {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("Restman")
+            .set_description(format!("Restman has to close.\n\n{message}"))
+            .show();
     }
 }

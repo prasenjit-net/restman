@@ -38,6 +38,8 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("restman: {error}");
+            #[cfg(target_os = "windows")]
+            platform::show_failure(&error.to_string());
             ExitCode::from(2)
         }
     }

@@ -102,6 +102,9 @@ jobs:
         run: cargo run --locked --package xtask -- set-version $env:RELEASE_VERSION
       - run: cargo test --workspace --locked
       - run: cargo build --release --locked
+      - name: Start the app
+        shell: pwsh
+        run: tools/start-windows.ps1 target/release/restman.exe window.png
       - name: Locate or install WiX Toolset
         shell: pwsh
         run: |
