@@ -1,6 +1,7 @@
 mod app;
 mod bootstrap;
 mod cli;
+mod code;
 mod files;
 mod format;
 mod history;

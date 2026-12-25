@@ -1,12 +1,17 @@
-//! The list of variables that opens when `{{` is typed in a field.
+//! The list that opens while something is typed that could be completed: a
+//! variable after `{{`, or a name that a body has elsewhere.
 
-use super::theme::{self, colors};
+use super::{
+    editor::{apply, selection},
+    theme::{self, colors},
+};
+use crate::{
+    code::{Edit, choices},
+    format::Language,
+};
 use eframe::egui::{
     self, Align, Area, Context, EventFilter, Frame, Id, Key, Label, Layout, Modifiers, Order, Rect,
-    Response, RichText, Sense, Ui,
-    text::{CCursor, CCursorRange},
-    text_edit::TextEditState,
-    vec2,
+    Response, RichText, Sense, Ui, vec2,
 };
 use restman_collection::display_value;
 use restman_engine::{DYNAMIC_VARIABLES, Variables};
@@ -15,7 +20,7 @@ const LIMIT: usize = 8;
 const VALUE_WIDTH: usize = 80;
 const ROW_HEIGHT: f32 = 24.0;
 
-/// A variable that fits what has been typed.
+/// Something that fits what has been typed.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Suggestion {
     pub name: String,
@@ -43,7 +48,7 @@ struct State {
     /// The start of the reference for which Escape closed the list.
     dismissed: Option<usize>,
     selected: usize,
-    rows: Vec<(Rect, String)>,
+    rows: Vec<Rect>,
     /// A row was pressed; the field keeps the focus until the button is up.
     pressed: bool,
 }
@@ -117,36 +122,69 @@ pub(crate) fn suggestions(variables: &Variables, typed: &str) -> Vec<Suggestion>
     found
 }
 
-/// The text with the reference completed, and where the cursor goes.
-fn complete(text: &str, open: Open, name: &str) -> (String, usize) {
-    let head = format!("{}{name}}}}}", &text[..open.start]);
-    let cursor = head.chars().count();
-    (head + &text[open.end..], cursor)
+/// What completes a reference.
+fn complete(open: Open, name: &str) -> Edit {
+    Edit::new(open.start..open.end, format!("{name}}}}}"), 0)
 }
 
-fn byte_of(text: &str, chars: usize) -> usize {
-    text.char_indices()
-        .nth(chars)
-        .map_or(text.len(), |(byte, _)| byte)
+/// Where suggestions come from.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub(crate) variables: Option<&'a Variables>,
+    pub(crate) language: Language,
 }
 
-/// The reference the cursor of a field is in.
-fn reference(ctx: &Context, id: Id, text: &str) -> Option<Open> {
-    let range = TextEditState::load(ctx, id)?.cursor.char_range()?;
-    if range.primary != range.secondary {
-        return None;
+impl<'a> From<&'a Variables> for Source<'a> {
+    fn from(variables: &'a Variables) -> Self {
+        Self {
+            variables: Some(variables),
+            language: Language::Plain,
+        }
     }
-    open_reference(text, byte_of(text, usize::from(range.primary.index)))
 }
 
-fn pick(ctx: &Context, id: Id, text: &mut String, open: Open, name: &str) {
-    let (completed, cursor) = complete(text, open, name);
-    *text = completed;
-    if let Some(mut state) = TextEditState::load(ctx, id) {
-        let at = CCursor::new(cursor);
-        state.cursor.set_char_range(Some(CCursorRange::one(at)));
-        state.store(ctx, id);
+/// What could be meant at the cursor.
+struct Offer {
+    start: usize,
+    options: Vec<Suggestion>,
+    edits: Vec<Edit>,
+}
+
+impl Source<'_> {
+    fn offer(self, text: &str, cursor: usize) -> Option<Offer> {
+        if let Some(open) = open_reference(text, cursor) {
+            let options = suggestions(self.variables?, &text[open.start..open.cursor]);
+            let edits = options.iter().take(LIMIT);
+            return Some(Offer {
+                start: open.start,
+                edits: edits.map(|option| complete(open, &option.name)).collect(),
+                options,
+            });
+        }
+        let (start, choices) = choices(text, cursor, self.language)?;
+        let (options, edits) = choices
+            .into_iter()
+            .map(|choice| {
+                let option = Suggestion {
+                    name: choice.name,
+                    value: Some(String::new()),
+                    source: choice.kind,
+                };
+                (option, choice.edit)
+            })
+            .unzip();
+        Some(Offer {
+            start,
+            options,
+            edits,
+        })
     }
+}
+
+/// What could be meant at the cursor of a field.
+fn offer(ctx: &Context, id: Id, text: &str, source: Source<'_>) -> Option<Offer> {
+    let selection = selection(ctx, id, text).filter(|selection| selection.is_empty())?;
+    source.offer(text, selection.start)
 }
 
 fn state(ctx: &Context, id: Id) -> State {
@@ -158,15 +196,16 @@ fn store(ctx: &Context, id: Id, state: State) {
     ctx.data_mut(|data| data.insert_temp(id.with("suggest"), state));
 }
 
-/// Handle the keys and clicks that choose a variable. Call before the field is
-/// added, so the keys do not reach it. Returns whether the text changed.
-pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, variables: &Variables) -> bool {
+/// Handle the keys and clicks that choose from the list. Call before the field
+/// is added, so the keys do not reach it. Returns whether the text changed.
+pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, source: Source<'_>) -> bool {
     let ctx = ui.ctx();
     let mut state = state(ctx, id);
     if state.listed.is_none() || !ui.memory(|memory| memory.has_focus(id)) {
         return false;
     }
-    let Some(open) = reference(ctx, id, text).filter(|open| state.listed == Some(open.start))
+    let Some(offer) = offer(ctx, id, text, source)
+        .filter(|offer| state.listed == Some(offer.start) && !offer.edits.is_empty())
     else {
         return false;
     };
@@ -174,19 +213,12 @@ pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, variables: &Variables) 
         let pointer = &input.pointer;
         pointer.primary_pressed().then(|| pointer.interact_pos())
     });
-    let row = press.flatten().and_then(|at| {
-        let row = state.rows.iter().find(|(rect, _)| rect.contains(at))?;
-        Some(row.1.clone())
-    });
-    state.pressed = row.is_some();
-    let mut picked = row;
+    let mut picked = press
+        .flatten()
+        .and_then(|at| state.rows.iter().position(|row| row.contains(at)));
+    state.pressed = picked.is_some();
     if picked.is_none() {
-        let mut options = suggestions(variables, &text[open.start..open.cursor]);
-        options.truncate(LIMIT);
-        let count = options.len();
-        if count == 0 {
-            return false;
-        }
+        let count = offer.edits.len().min(LIMIT);
         state.selected = state.selected.min(count - 1);
         let pressed = |key: Key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
         if pressed(Key::ArrowDown) {
@@ -195,27 +227,30 @@ pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, variables: &Variables) 
             state.selected = (state.selected + count - 1) % count;
         } else if pressed(Key::Escape) {
             state.listed = None;
-            state.dismissed = Some(open.start);
+            state.dismissed = Some(offer.start);
         } else if pressed(Key::Enter) || pressed(Key::Tab) {
-            picked = Some(options.swap_remove(state.selected).name);
+            picked = Some(state.selected);
         }
     }
-    if let Some(name) = &picked {
-        pick(ctx, id, text, open, name);
+    let edit = picked.and_then(|index| offer.edits.get(index));
+    if let Some(edit) = edit {
+        apply(ctx, id, text, edit);
         state.listed = None;
     }
     store(ctx, id, state);
-    picked.is_some()
+    edit.is_some()
 }
 
-/// Show the list next to `anchor` while a reference is being typed.
+/// Show the list next to `anchor` while something that could be completed is
+/// being typed. `typed` is whether the text was just changed by typing.
 pub(crate) fn after(
     ui: &Ui,
     id: Id,
     field: &Response,
+    typed: bool,
     anchor: Rect,
     text: &str,
-    variables: &Variables,
+    source: Source<'_>,
 ) {
     let ctx = ui.ctx();
     let mut state = state(ctx, id);
@@ -226,20 +261,22 @@ pub(crate) fn after(
     }
     state.rows.clear();
     let focused = ui.memory(|memory| memory.has_focus(id));
-    let open = reference(ctx, id, text).filter(|_| focused);
-    let start = open.map(|open| open.start);
+    // Looking through a long text is only worth it when it matters.
+    let needed = focused && (typed || state.listed.is_some() || state.dismissed.is_some());
+    let offer = needed.then(|| offer(ctx, id, text, source)).flatten();
+    let start = offer.as_ref().map(|offer| offer.start);
     if state.dismissed != start {
         state.dismissed = None;
     }
-    if field.changed() {
+    if typed {
         state.selected = 0;
         state.listed = start.filter(|_| state.dismissed.is_none());
     } else if state.listed != start {
         state.listed = None;
     }
-    let options = open
+    let options = offer
         .filter(|_| state.listed.is_some())
-        .map(|open| suggestions(variables, &text[open.start..open.cursor]))
+        .map(|offer| offer.options)
         .unwrap_or_default();
     if !options.is_empty() {
         // Tab and Escape are for the list, not for leaving the field.
@@ -264,7 +301,7 @@ fn list(
     width: f32,
     options: &[Suggestion],
     selected: usize,
-) -> Vec<(Rect, String)> {
+) -> Vec<Rect> {
     let colors = colors();
     let mut rows = Vec::new();
     let lines = options.len().min(LIMIT + 1) as f32;
@@ -295,7 +332,7 @@ fn list(
                     ui.painter().rect_filled(rect, 4.0, fill);
                 }
                 row(ui, rect.shrink2(vec2(8.0, 0.0)), option);
-                rows.push((rect, option.name.clone()));
+                rows.push(rect);
             }
             if options.len() > LIMIT {
                 let more = format!("{} more; type to narrow the list", options.len() - LIMIT);
@@ -386,12 +423,9 @@ mod tests {
     #[test]
     fn completes_the_reference() {
         let open = open_reference("a {{ho}}b", 6).unwrap();
-        assert_eq!(
-            complete("a {{ho}}b", open, "host"),
-            ("a {{host}}b".into(), 10)
-        );
+        assert_eq!(complete(open, "host").apply("a {{ho}}b"), "a {{host}}b");
         let open = open_reference("a {{ho", 6).unwrap();
-        assert_eq!(complete("a {{ho", open, "host"), ("a {{host}}".into(), 10));
+        assert_eq!(complete(open, "host").apply("a {{ho"), "a {{host}}");
         // `|` is the cursor.
         for (before, after) in [
             ("{{ba|se}}/a", "{{host}}|/a"),
@@ -402,8 +436,9 @@ mod tests {
         ] {
             let text = before.replace('|', "");
             let open = open_reference(&text, before.find('|').unwrap()).unwrap();
-            let (mut text, cursor) = complete(&text, open, "host");
-            text.insert(byte_of(&text, cursor), '|');
+            let edit = complete(open, "host");
+            let mut text = edit.apply(&text);
+            text.insert(edit.selection.start, '|');
             assert_eq!(text, after, "{before}");
         }
     }

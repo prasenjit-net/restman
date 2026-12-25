@@ -1195,3 +1195,198 @@ fn suggestions_open_at_the_cursor_of_a_body() {
     let request = serde_json::to_value(&item.request).unwrap();
     assert_eq!(request["body"]["raw"], json!("{\n  \"a\": \"{{base}}\""));
 }
+
+/// A request with a raw body, and the cursor at the end of it.
+fn editing(directory: &Path, language: &str, body: &str) -> Harness<'static, RestmanApp> {
+    let request = json!({"method": "POST", "url": "http://h/a", "body": {
+        "mode": "raw", "raw": body, "options": {"raw": {"language": language}}}});
+    let path = project(
+        directory,
+        "http://h",
+        json!([{"name": "A", "request": request}]),
+    );
+    let mut harness = opened(&path);
+    click(&mut harness, "A");
+    harness.get_by_role_and_label(EDITOR, "Code").click();
+    harness.run_steps(3);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.key_press(Key::ArrowRight);
+    harness.run_steps(2);
+    harness
+}
+
+const EDITOR: egui::accesskit::Role = egui::accesskit::Role::MultilineTextInput;
+
+fn type_letters(harness: &mut Harness<'_, RestmanApp>, text: &str) {
+    for letter in text.chars() {
+        harness.event(egui::Event::Text(letter.into()));
+        harness.run_steps(1);
+    }
+    harness.run_steps(2);
+}
+
+fn raw_body(harness: &Harness<'_, RestmanApp>) -> String {
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    let request = serde_json::to_value(&item.request).unwrap();
+    request["body"]["raw"].as_str().unwrap_or_default().into()
+}
+
+#[test]
+fn json_bodies_are_typed_with_help() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = editing(directory.path(), "json", "");
+    type_letters(&mut harness, "{");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, "\"items\": [{\"name\": {{ba");
+    harness.get_by_label("base");
+    press(&mut harness, Key::Enter);
+    assert_eq!(
+        raw_body(&harness),
+        "{\n  \"items\": [{\"name\": {{base}}}]\n}"
+    );
+    // Out of the object, and on to another one.
+    type_letters(&mut harness, "}, {\"n");
+    harness.get_by_label("name");
+    screenshot(&mut harness, "editor-json");
+    press(&mut harness, Key::Tab);
+    type_letters(&mut harness, "t");
+    press(&mut harness, Key::Enter);
+    let done = "{\n  \"items\": [{\"name\": {{base}}}, {\"name\": true}]\n}";
+    assert_eq!(raw_body(&harness), done);
+    assert!(harness.query_by_label_contains("Line ").is_none());
+    click(&mut harness, "Format");
+    let formatted = raw_body(&harness);
+    assert!(formatted.contains("    {\n      \"name\": {{base}}\n    },"));
+    harness.get_by_role_and_label(EDITOR, "Code").focus();
+    harness.run_steps(2);
+    command(&mut harness, Key::Z);
+    assert_eq!(raw_body(&harness), done, "one undo takes formatting back");
+}
+
+#[test]
+fn each_smart_edit_is_undone_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let start = "{\n  \"a\": 1\n}";
+    for (key, modifiers, changed) in [
+        (Key::Tab, Modifiers::NONE, "  {\n    \"a\": 1\n  }"),
+        (Key::Tab, Modifiers::SHIFT, "{\n\"a\": 1\n}"),
+    ] {
+        let mut harness = editing(directory.path(), "json", start);
+        command(&mut harness, Key::A);
+        harness.key_press_modifiers(modifiers, key);
+        harness.run_steps(3);
+        assert_eq!(raw_body(&harness), changed);
+        command(&mut harness, Key::Z);
+        assert_eq!(raw_body(&harness), start);
+    }
+    let mut harness = editing(directory.path(), "json", "[1, ");
+    type_letters(&mut harness, "[");
+    assert_eq!(raw_body(&harness), "[1, []");
+    press(&mut harness, Key::Backspace);
+    assert_eq!(raw_body(&harness), "[1, ");
+    command(&mut harness, Key::Z);
+    assert_eq!(raw_body(&harness), "[1, []");
+    command(&mut harness, Key::Z);
+    assert_eq!(raw_body(&harness), "[1, ");
+}
+
+#[test]
+fn xml_bodies_are_typed_with_help() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = editing(directory.path(), "xml", "");
+    type_letters(&mut harness, "<order id=\"1\">");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, "<item sku=\"x\"/><it");
+    harness.get_by_label("item");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, " sk");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, "y\">{{base}} & z</item>");
+    let body = "<order id=\"1\">\n  <item sku=\"x\"/><item sku=\"y\">{{base}} & z</item>\n</order>";
+    assert_eq!(raw_body(&harness), body);
+    harness.get_by_label_contains("Line 2: An & is written as &amp;");
+    screenshot(&mut harness, "editor-xml");
+    for _ in 0.." z</item>".len() {
+        harness.key_press(Key::ArrowLeft);
+    }
+    type_letters(&mut harness, "amp;");
+    assert!(harness.query_by_label_contains("Line ").is_none());
+    click(&mut harness, "Format");
+    let body = "<order id=\"1\">\n  <item sku=\"x\"/>\n  <item sku=\"y\">{{base}} &amp; z</item>\n</order>";
+    assert_eq!(raw_body(&harness), body);
+}
+
+#[test]
+fn plain_bodies_are_left_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = editing(directory.path(), "text", "  a");
+    type_letters(&mut harness, "{\"<b>");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, "(");
+    assert_eq!(raw_body(&harness), "  a{\"<b>\n(");
+}
+
+#[test]
+fn new_lines_stay_in_view() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = editing(
+        directory.path(),
+        "json",
+        &format!("[{}1", "1,\n".repeat(200)),
+    );
+    let before = harness
+        .get_by_role_and_label(EDITOR, "Code")
+        .rect()
+        .bottom();
+    for _ in 0..12 {
+        press(&mut harness, Key::Enter);
+    }
+    harness.run();
+    let after = harness
+        .get_by_role_and_label(EDITOR, "Code")
+        .rect()
+        .bottom();
+    assert!((after - before).abs() < 30.0, "{before} {after}");
+}
+
+#[test]
+fn graphql_is_typed_with_help() {
+    let directory = tempfile::tempdir().unwrap();
+    let request = json!({"method": "POST", "url": "http://h/a",
+        "body": {"mode": "graphql", "graphql": {"query": "", "variables": ""}}});
+    let path = project(
+        directory.path(),
+        "http://h",
+        json!([{"name": "A", "request": request}]),
+    );
+    let mut harness = opened(&path);
+    click(&mut harness, "A");
+    let editor = |harness: &mut Harness<'_, RestmanApp>, index: usize| {
+        let editors = harness.get_all_by_role_and_label(EDITOR, "Code");
+        editors.collect::<Vec<_>>()[index].click();
+        harness.run_steps(3);
+    };
+    editor(&mut harness, 0);
+    type_letters(&mut harness, "query {");
+    press(&mut harness, Key::Enter);
+    type_letters(&mut harness, "a(b: \"c\")");
+    editor(&mut harness, 1);
+    type_letters(&mut harness, "{\"b\" 1");
+    let message = "Line 1: Expected a colon after the property name";
+    let message = harness.get_by_label(message).rect();
+    let editors = harness.get_all_by_role_and_label(EDITOR, "Code");
+    let editor = editors.last().unwrap().rect();
+    assert!(
+        message.top() >= editor.bottom() - 1.0,
+        "{message:?} {editor:?}"
+    );
+    assert!((message.left() - editor.left()).abs() < 1.0);
+    screenshot(&mut harness, "editor-graphql");
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    let request = serde_json::to_value(&item.request).unwrap();
+    let graphql = &request["body"]["graphql"];
+    assert_eq!(graphql["query"], json!("query {\n  a(b: \"c\")\n}"));
+    assert_eq!(graphql["variables"], json!("{\"b\" 1}"));
+}

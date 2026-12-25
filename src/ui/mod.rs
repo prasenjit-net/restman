@@ -2,6 +2,7 @@
 //! and return commands for the rest; they never touch files themselves.
 mod console;
 mod dialog;
+mod editor;
 mod environment;
 mod fields;
 mod finder;

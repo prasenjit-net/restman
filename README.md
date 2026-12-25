@@ -65,6 +65,9 @@ The light theme, with an environment's values and the console open:
   looks like production.
 - Typing `{{` lists the variables you can use, with their values. Enter, Tab or a
   click fills one in; Esc closes the list.
+- JSON and XML bodies are indented, closed and checked as you type, and names used
+  elsewhere in the body are suggested. Format indents all of it; variables may
+  stand anywhere.
 - JSON responses can be folded and shown as a table. Hover a line for its path;
   click its text to copy it.
 - Panes can be hidden and resized, and request and response put side by side. The

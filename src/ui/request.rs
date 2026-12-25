@@ -1,6 +1,6 @@
 //! Editors for a request, a folder and the collection.
 use super::{
-    Page,
+    Page, editor,
     fields::{self, AuthContext, Table, padded},
     icons::{self, Icon},
     suggest, syntax,
@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     app::{Command, OpenCollection, Section, Subject, Tab, keep_in_collection},
-    format::{Language, pretty_json},
+    format::Language,
     model::{ItemPath, inherited_auth, item_at_mut},
     sender::changes,
 };
@@ -220,7 +220,7 @@ fn field(
         .color(colors().faint);
     let mut layouter = syntax::address_layouter(variables, font.clone());
     let field_id = id.with("url");
-    let typed = suggest::before(ui, field_id, &mut text, variables);
+    let typed = suggest::before(ui, field_id, &mut text, variables.into());
     let edit = TextEdit::singleline(&mut text)
         .id(field_id)
         .font(font)
@@ -232,7 +232,15 @@ fn field(
         .layouter(&mut layouter);
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("url").max_rect(place));
     let field = theme::named(child.add(edit), "URL");
-    suggest::after(ui, field_id, &field, field.rect, &text, variables);
+    suggest::after(
+        ui,
+        field_id,
+        &field,
+        field.changed(),
+        field.rect,
+        &text,
+        variables.into(),
+    );
     if field.changed() || typed {
         // The field drops line breaks; look at what was pasted.
         let pasted = ui.input(|input| {
@@ -552,7 +560,7 @@ fn script(ui: &mut Ui, id: Id, events: &mut Vec<Event>, listen: &str) -> bool {
     } else {
         "pm.variables.set(\"time\", Date.now());"
     };
-    let changed = fields::code(
+    let changed = editor::show(
         ui,
         id.with(listen),
         &mut source,
@@ -582,6 +590,15 @@ const LANGUAGES: [(&str, &str); 5] = [
     ("html", "HTML"),
     ("javascript", "JavaScript"),
 ];
+
+fn language_of(body: &Body) -> Language {
+    match body.raw_language() {
+        Some("json") => Language::Json,
+        Some("xml") => Language::Xml,
+        Some("javascript") => Language::JavaScript,
+        _ => Language::Plain,
+    }
+}
 
 fn body(
     ui: &mut Ui,
@@ -628,15 +645,13 @@ fn body(
                 }
             });
         theme::named(combo.response, "Language");
-        if language == "json"
-            && ui
-                .button("Format")
-                .on_hover_text("Indent the JSON")
-                .clicked()
-            && let Some(pretty) = body.raw.as_deref().and_then(pretty_json)
-        {
-            body.raw = Some(pretty);
-            changed = true;
+        let language = language_of(body);
+        if matches!(language, Language::Json | Language::Xml) {
+            let mut text = body.raw.clone().unwrap_or_default();
+            if editor::format_button(ui, id.with("raw"), &mut text, language) {
+                body.raw = Some(text);
+                changed = true;
+            }
         }
     });
     ui.add_space(8.0);
@@ -655,14 +670,10 @@ fn body(
     };
     changed |= match mode.as_str() {
         "raw" => {
-            let language = match body.raw_language() {
-                Some("json") => Language::Json,
-                Some("javascript") => Language::JavaScript,
-                _ => Language::Plain,
-            };
+            let language = language_of(body);
             let mut text = body.raw.clone().unwrap_or_default();
             let changed =
-                fields::code(ui, id.with("raw"), &mut text, language, "", Some(variables));
+                editor::show(ui, id.with("raw"), &mut text, language, "", Some(variables));
             if changed {
                 body.raw = Some(text);
             }
@@ -758,13 +769,14 @@ fn graphql(ui: &mut Ui, id: Id, content: &mut Value, variables: &Variables) -> b
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         for (key, language, hint) in [
-            ("query", Language::Plain, "query { … }"),
+            ("query", Language::GraphQl, "query { … }"),
             ("variables", Language::Json, "{ \"name\": \"value\" }"),
         ] {
-            ui.allocate_ui(half, |ui| {
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            ui.allocate_ui_with_layout(half, layout, |ui| {
                 ui.set_min_size(half);
                 let mut text = display_value(&content[key]);
-                if fields::code(ui, id.with(key), &mut text, language, hint, Some(variables)) {
+                if editor::show(ui, id.with(key), &mut text, language, hint, Some(variables)) {
                     content[key] = text.into();
                     changed = true;
                 }
