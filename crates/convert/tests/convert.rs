@@ -95,7 +95,13 @@ fn odd_input_is_reported() {
 
 /// Requests that need care with quoting, files and headers.
 fn awkward(base: &str, directory: &Path) -> Collection {
-    let file = directory.join("it's a \"file\".txt");
+    // Windows allows no double quotes in file names.
+    let name = if cfg!(windows) {
+        "it's a file.txt"
+    } else {
+        "it's a \"file\".txt"
+    };
+    let file = directory.join(name);
     std::fs::write(&file, "line 1\nline 2\n").unwrap();
     let request = |method: &str, body: Value| {
         json!({"name": "r", "request": {"method": method, "url": format!("{base}/p a/{{{{x}}}}?q='\"é&l=[1]"),
