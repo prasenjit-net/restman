@@ -203,3 +203,36 @@ async fn scripts_can_manage_cookies_but_not_upload_files() {
     assert!(received[0].body.is_empty());
     assert_eq!(received[1].header("cookie"), Some("made=here"));
 }
+
+#[tokio::test]
+async fn single_sends_share_cookies_and_inherit_scripts() {
+    let server = Server::start(|_| Reply::new("200 OK", "").header("Set-Cookie", "a=1; Path=/"));
+    let suite = collection(
+        &server.url(),
+        json!([script(
+            "prerequest",
+            "pm.environment.set('seen', pm.info.requestName);"
+        )]),
+        json!([{"name": "Same", "request": "{{base}}/1"}, {"name": "Same", "request": "{{base}}/2"}]),
+    );
+    let jar = CookieJar::default();
+    let mut variables = Variables {
+        collection: Variables::collection_scope(&suite.variable),
+        ..Variables::default()
+    };
+    let items = suite.requests();
+    for item in [items[1], items[0]] {
+        let options = RunOptions::default();
+        let summary = send(&suite, item, &mut variables, &options, jar.clone(), |_| {}).await;
+        assert_eq!(summary.unwrap().failures(), 0);
+    }
+    assert_eq!(variables.environment["seen"], json!("Same"));
+    let received = server.received();
+    assert_eq!(received[0].target, "/2");
+    assert_eq!(received[1].header("cookie"), Some("a=1"));
+    let url = server.url().parse().unwrap();
+    let cookies = jar.matching(&url);
+    assert_eq!(cookies[0].name, "a");
+    jar.remove(&cookies[0]);
+    assert!(jar.matching(&url).is_empty());
+}

@@ -2,9 +2,9 @@
 
 A native API client for Postman v2.1 collections, built with Rust and egui.
 
-Early development. The app opens a collection and browses its requests, and
-`restman run` runs them from the command line, scripts and tests included.
-Sending and editing in the app are not built yet; see [PLAN.md](PLAN.md).
+Early development. The app opens, edits, sends and saves collections, and
+`restman run` runs them from the command line, scripts and tests included. See
+[PLAN.md](PLAN.md) for what comes next.
 
 ## Use
 
@@ -16,6 +16,23 @@ make check     # what CI runs: format, clippy, tests
 make bundle    # target/Restman.app (macOS)
 make help      # everything else
 ```
+
+## In the app
+
+- Edits change the open collection; Save writes it back to its file. If another
+  program changed the file meanwhile, you are asked first.
+- Variables set by scripts last until you close the app. They stay out of your
+  files unless you choose Keep in the environment or collection editor.
+- Clicking a request opens a preview, which the next click replaces. Editing,
+  sending or double-clicking keeps it open.
+- Files named in request bodies are looked up next to the collection file.
+
+| Shortcut (Ctrl on Windows and Linux) | |
+| --- | --- |
+| Cmd+Enter | Send |
+| Cmd+S, Cmd+Shift+S | Save, save as |
+| Cmd+N, Cmd+O | New request, open collection |
+| Cmd+W | Close tab |
 
 ## Layout
 

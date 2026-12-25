@@ -1,6 +1,7 @@
 //! Colors, type sizes and widget states, taken from Lumen's dark theme.
 use eframe::egui::{
-    self, Color32, Context, CornerRadius, FontId, Shadow, Stroke, TextStyle, ThemePreference, vec2,
+    self, Color32, Context, CornerRadius, FontId, Frame, Painter, Pos2, Response, Sense, Shadow,
+    Stroke, TextStyle, ThemePreference, Ui, WidgetInfo, vec2,
 };
 
 pub(crate) const META_SIZE: f32 = 11.0;
@@ -14,12 +15,66 @@ pub(crate) const TEXT: Color32 = Color32::from_rgb(204, 204, 204);
 pub(crate) const MUTED: Color32 = Color32::from_rgb(157, 157, 157);
 pub(crate) const HOVER: Color32 = Color32::from_rgb(43, 43, 43);
 pub(crate) const ERROR: Color32 = Color32::from_rgb(244, 135, 113);
+pub(crate) const BRIGHT: Color32 = Color32::from_rgb(235, 235, 235);
+pub(crate) const FAINT: Color32 = Color32::from_rgb(105, 105, 105);
+pub(crate) const GOOD: Color32 = Color32::from_rgb(137, 209, 133);
+pub(crate) const REFERENCE: Color32 = Color32::from_rgb(229, 168, 91);
+pub(crate) const INPUT_DARK: Color32 = Color32::from_rgb(24, 24, 24);
 const BORDER: Color32 = Color32::from_rgb(43, 43, 43);
 const FLOAT_BORDER: Color32 = Color32::from_rgb(69, 69, 69);
 const INPUT: Color32 = Color32::from_rgb(49, 49, 49);
 const BUTTON: Color32 = Color32::from_rgb(58, 61, 65);
 const BUTTON_HOVER: Color32 = Color32::from_rgb(70, 73, 78);
 const BUTTON_PRESSED: Color32 = Color32::from_rgb(44, 47, 51);
+
+/// A pane with the shared rounded corners.
+pub(crate) fn surface(fill: Color32) -> Frame {
+    Frame::new().fill(fill).corner_radius(CornerRadius::same(5))
+}
+
+/// A cross that removes or closes something, named by `action`.
+pub(crate) fn close_button(ui: &mut Ui, action: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(20.0, 22.0), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(egui::Role::Button, true, action));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 3.0, HOVER);
+    }
+    cross(ui.painter(), rect.center());
+    response.on_hover_text(action)
+}
+
+pub(crate) fn cross(painter: &Painter, center: Pos2) {
+    let stroke = Stroke::new(1.2, MUTED);
+    for corner in [vec2(3.5, 3.5), vec2(3.5, -3.5)] {
+        painter.line_segment([center - corner, center + corner], stroke);
+    }
+}
+
+/// Name a control that shows no label of its own, for screen readers.
+pub(crate) fn named(response: Response, name: &str) -> Response {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
+pub(crate) fn status_color(status: u16) -> Color32 {
+    match status {
+        200..=299 => GOOD,
+        300..=399 => Color32::from_rgb(117, 190, 255),
+        400.. => ERROR,
+        _ => MUTED,
+    }
+}
+
+/// A method in at most five letters.
+pub(crate) fn short_method(method: &str) -> &str {
+    match method {
+        "DELETE" => "DEL",
+        "OPTIONS" => "OPT",
+        other => other,
+    }
+}
 
 pub(crate) fn method_color(method: &str) -> Color32 {
     match method {

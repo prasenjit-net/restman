@@ -1,6 +1,6 @@
 use crate::{
-    Client, ClientOptions, PrepareError, PreparedRequest, Response, Scope, SendError, Step,
-    UnknownFolder, Variables, cookies, plan, prepare,
+    Client, ClientOptions, CookieJar, PrepareError, PreparedRequest, Response, Scope, SendError,
+    Step, UnknownFolder, Variables, cookies, plan, prepare,
     scripts::{self, ScriptHost},
 };
 use restman_collection::{Collection, RequestItem};
@@ -186,6 +186,40 @@ pub async fn run(
     Ok(run.summary)
 }
 
+/// Send one request of a collection, scripts included. `item` must be part of
+/// `collection`, which provides inherited auth, scripts and settings.
+pub async fn send(
+    collection: &Collection,
+    item: &RequestItem,
+    variables: &mut Variables,
+    options: &RunOptions,
+    cookies: CookieJar,
+    mut report: impl FnMut(Event),
+) -> Result<Summary, RunError> {
+    let steps = plan(collection, &[])?;
+    let step = steps
+        .iter()
+        .find(|step| std::ptr::eq(step.item, item))
+        .ok_or_else(|| UnknownFolder(item.name.clone().unwrap_or_default()))?;
+    let started = Instant::now();
+    let mut run = Run {
+        collection: collection.name(),
+        iterations: 1,
+        variables,
+        options,
+        client: Client::with_cookies(options.client.clone(), cookies),
+        sandbox: None,
+        summary: Summary {
+            iterations: 1,
+            ..Summary::default()
+        },
+        report: &mut report,
+    };
+    run.step(step, 1).await?;
+    run.summary.duration = started.elapsed();
+    Ok(run.summary)
+}
+
 /// Where `setNextRequest` leads.
 enum Next {
     InOrder,
@@ -310,7 +344,7 @@ impl Run<'_> {
             let mut context = scripts::context(self.variables, request.clone());
             if let Some(response) = response {
                 context["response"] = scripts::response_json(response);
-                context["cookies"] = cookies::for_url(&self.client.cookies, &response.url);
+                context["cookies"] = cookies::for_url(&self.client.cookies.lock(), &response.url);
             }
             let script = Script {
                 listen: listen.into(),

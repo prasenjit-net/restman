@@ -1,6 +1,6 @@
 use crate::{Description, Extra, KeyValue, display_value, lenient::*};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// A request body. Postman keeps the content of every mode the user has filled
 /// in; only the one named by `mode` is sent.
@@ -44,6 +44,17 @@ impl Body {
     /// `json`, `xml`, `javascript`… as chosen for a raw body.
     pub fn raw_language(&self) -> Option<&str> {
         self.options.as_ref()?.pointer("/raw/language")?.as_str()
+    }
+
+    pub fn set_raw_language(&mut self, language: &str) {
+        let options = self.options.get_or_insert_with(|| json!({}));
+        if !options.is_object() {
+            *options = json!({});
+        }
+        if !options["raw"].is_object() {
+            options["raw"] = json!({});
+        }
+        options["raw"]["language"] = language.into();
     }
 }
 

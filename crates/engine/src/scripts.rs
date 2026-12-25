@@ -201,12 +201,12 @@ impl Host for ScriptHost<'_> {
         let response = outcome.map_err(|error| error.to_string())?;
         Ok(HostReply {
             response: response_json(&response),
-            cookies: cookies::for_url(&self.client.cookies, &response.url),
+            cookies: cookies::for_url(&self.client.cookies.lock(), &response.url),
         })
     }
 
     fn cookies(&mut self, method: &str, arguments: &[Value]) -> Result<Value, String> {
-        cookies::call(&mut self.client.cookies, method, arguments)
+        cookies::call(&mut self.client.cookies.lock(), method, arguments)
     }
 }
 

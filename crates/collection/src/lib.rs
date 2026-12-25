@@ -19,7 +19,7 @@ pub use document::{Document, FormatError};
 pub use environment::{Environment, EnvironmentValue};
 pub use item::{
     Collection, Event, Folder, Info, Item, Request, RequestItem, RequestSpec, SCHEMA_V2_1,
-    SavedResponse, Script,
+    SavedResponse, Script, script_source, set_script_source,
 };
 pub use url::{Url, UrlParts, UrlPath, UrlSegment};
 pub use value::{Description, Headers, KeyValue, TextOrLines, Variable, display_value};

@@ -6,7 +6,8 @@ use std::path::PathBuf;
 pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     platform::release_own_console();
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut, reason = "changed on macOS only")]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 760.0])
             .with_min_inner_size([720.0, 480.0])
@@ -16,6 +17,15 @@ pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
             ),
         ..Default::default()
     };
+    // The default menu's Quit ends the process without a chance to save. The
+    // app handles the shortcut itself.
+    #[cfg(target_os = "macos")]
+    {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        }));
+    }
     eframe::run_native(
         "Restman",
         options,
