@@ -29,6 +29,7 @@ pub(crate) enum Icon {
     Search,
     Sun,
     Trash,
+    Up,
     Variables,
 }
 
@@ -173,6 +174,7 @@ fn parts(icon: Icon) -> &'static [Part] {
             Line(&[(6.0, 4.5), (6.0, 3.0), (10.0, 3.0), (10.0, 4.5)]),
             Line(&[(4.5, 4.5), (5.0, 13.5), (11.0, 13.5), (11.5, 4.5)]),
         ],
+        Icon::Up => &[Line(&[(4.0, 10.0), (8.0, 6.0), (12.0, 10.0)])],
         Icon::Variables => &[
             Line(&[
                 (5.5, 2.5),

@@ -7,7 +7,7 @@ use eframe::egui::{
     text::{LayoutJob, TextFormat},
 };
 use restman_engine::{Variables, references};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 pub(crate) const CODE_SIZE: f32 = 13.0;
 pub(crate) const LINE_HEIGHT: f32 = 21.0;
@@ -26,11 +26,39 @@ fn token_color(token: Token) -> Color32 {
 }
 
 pub(crate) fn code(text: &str, language: Language) -> LayoutJob {
+    marked(text, language, &[])
+}
+
+/// With some parts on a background: what a search has found, and whether it is
+/// the current match.
+pub(crate) fn marked(text: &str, language: Language, marks: &[(Range<usize>, bool)]) -> LayoutJob {
+    let colors = theme::colors();
+    let mut marks = marks.iter().peekable();
     let mut job = LayoutJob::default();
     for (range, token) in tokens(text, language) {
         let mut format = TextFormat::simple(FontId::monospace(CODE_SIZE), token_color(token));
         format.line_height = Some(LINE_HEIGHT);
-        job.append(&text[range], 0.0, format);
+        let mut at = range.start;
+        while at < range.end {
+            while marks.next_if(|(mark, _)| mark.end <= at).is_some() {}
+            let mark = marks.peek().filter(|(mark, _)| mark.start < range.end);
+            let mut format = format.clone();
+            let end = match mark {
+                Some((mark, _)) if mark.start > at => mark.start,
+                Some((mark, current)) => {
+                    if *current {
+                        format.background = colors.accent;
+                        format.color = colors.on_accent;
+                    } else {
+                        format.background = colors.accent.gamma_multiply(0.28);
+                    }
+                    mark.end.min(range.end)
+                }
+                None => range.end,
+            };
+            job.append(&text[at..end], 0.0, format);
+            at = end;
+        }
     }
     job
 }
