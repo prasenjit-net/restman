@@ -1058,3 +1058,140 @@ fn typing_braces_suggests_variables() {
     let item = app.request(&app.tabs[app.active].subject).unwrap();
     assert_eq!(item.request.url(), "http://h/a?x={{base}}");
 }
+
+/// A request with several variables in reach, and the cursor in its address.
+fn suggesting(directory: &Path, url: &str) -> Harness<'static, RestmanApp> {
+    let path = directory.join("api.json");
+    let collection = json!({
+        "info": {"name": "API", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+        "item": [{"name": "A", "request": {"method": "POST", "url": url,
+            "body": {"mode": "raw", "raw": "", "options": {"raw": {"language": "json"}}}}}],
+        "variable": [
+            {"key": "base", "value": "http://h"},
+            {"key": "basic", "value": "b"},
+            {"key": "password", "value": "hunter2", "type": "secret"}
+        ]
+    });
+    fs::write(&path, collection.to_string()).unwrap();
+    let mut harness = opened(&path);
+    click(&mut harness, "A");
+    focus_url(&mut harness);
+    harness.key_press(Key::End);
+    harness.run_steps(2);
+    harness
+}
+
+fn type_text(harness: &mut Harness<'_, RestmanApp>, text: &str) {
+    harness.event(egui::Event::Text(text.into()));
+    harness.run_steps(3);
+}
+
+fn press(harness: &mut Harness<'_, RestmanApp>, key: Key) {
+    harness.key_press(key);
+    harness.run_steps(3);
+}
+
+fn address(harness: &Harness<'_, RestmanApp>) -> String {
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    item.request.url().to_string()
+}
+
+#[test]
+fn typing_goes_on_after_choosing_a_variable() {
+    let directory = tempfile::tempdir().unwrap();
+    for key in [Key::Enter, Key::Tab] {
+        let mut harness = suggesting(directory.path(), "http://h/a");
+        type_text(&mut harness, "?x={{ba");
+        press(&mut harness, key);
+        type_text(&mut harness, "&y");
+        assert_eq!(address(&harness), "http://h/a?x={{base}}&y", "{key:?}");
+    }
+
+    let mut harness = suggesting(directory.path(), "http://h/a");
+    type_text(&mut harness, "?x={{");
+    let at = harness.get_by_label("basic").rect().center();
+    harness.hover_at(at);
+    harness.run_steps(2);
+    harness.drag_at(at);
+    harness.run_steps(2);
+    harness.drop_at(at);
+    harness.run_steps(3);
+    type_text(&mut harness, "&y");
+    assert_eq!(address(&harness), "http://h/a?x={{basic}}&y");
+}
+
+#[test]
+fn escape_only_closes_the_suggestions() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = suggesting(directory.path(), "http://h/a");
+    type_text(&mut harness, "?x={{b");
+    harness.get_by_label("basic");
+    press(&mut harness, Key::Escape);
+    assert!(harness.query_by_label("basic").is_none());
+    type_text(&mut harness, "a");
+    assert!(harness.query_by_label("basic").is_none(), "stays closed");
+    assert_eq!(address(&harness), "http://h/a?x={{ba");
+    // The next reference is a new chance, and a second Escape leaves the field.
+    type_text(&mut harness, "}}{{ba");
+    harness.get_by_label("basic");
+    press(&mut harness, Key::Escape);
+    press(&mut harness, Key::Escape);
+    type_text(&mut harness, "z");
+    assert_eq!(address(&harness), "http://h/a?x={{ba}}{{ba");
+}
+
+#[test]
+fn a_reference_is_replaced_as_a_whole() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = suggesting(directory.path(), "{{base}}/a");
+    harness.key_press(Key::Home);
+    for _ in 0..4 {
+        harness.key_press(Key::ArrowRight);
+    }
+    harness.run_steps(3);
+    let listed = harness.query_by_label("basic").is_some();
+    assert!(!listed, "moving the cursor opens nothing");
+    type_text(&mut harness, "s");
+    press(&mut harness, Key::ArrowDown);
+    press(&mut harness, Key::Enter);
+    assert_eq!(address(&harness), "{{basic}}/a");
+}
+
+#[test]
+fn suggestions_hide_secrets_and_start_at_the_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = suggesting(directory.path(), "http://h/a");
+    type_text(&mut harness, "?x={{");
+    harness.get_by_label("password");
+    assert!(harness.query_by_label_contains("hunter2").is_none());
+    press(&mut harness, Key::ArrowDown);
+    type_text(&mut harness, "bas");
+    press(&mut harness, Key::Enter);
+    assert_eq!(address(&harness), "http://h/a?x={{base}}");
+    type_text(&mut harness, "&y={{$random");
+    harness.get_by_label_contains("more; type to narrow");
+    screenshot(&mut harness, "suggestions");
+}
+
+#[test]
+fn suggestions_open_at_the_cursor_of_a_body() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = suggesting(directory.path(), "http://h/a");
+    click(&mut harness, "Body");
+    let role = egui::accesskit::Role::MultilineTextInput;
+    let editor = harness.get_by_role_and_label(role, "Code");
+    let top = editor.rect().top();
+    editor.click();
+    harness.run_steps(3);
+    type_text(&mut harness, "{\n  \"a\": \"{{ba");
+    let list = harness.get_by_label("basic").rect();
+    assert!(list.top() - top < 100.0, "{list:?} is far from {top}");
+    screenshot(&mut harness, "suggestions-body");
+    press(&mut harness, Key::Tab);
+    type_text(&mut harness, "\"");
+    let app = harness.state();
+    let item = app.request(&app.tabs[app.active].subject).unwrap();
+    let request = serde_json::to_value(&item.request).unwrap();
+    assert_eq!(request["body"]["raw"], json!("{\n  \"a\": \"{{base}}\""));
+}

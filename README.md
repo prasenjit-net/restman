@@ -63,6 +63,8 @@ The light theme, with an environment's values and the console open:
   them to the collection.
 - Click the environment at the bottom left to switch. It turns red when its name
   looks like production.
+- Typing `{{` lists the variables you can use, with their values. Enter, Tab or a
+  click fills one in; Esc closes the list.
 - JSON responses can be folded and shown as a table. Hover a line for its path;
   click its text to copy it.
 - Panes can be hidden and resized, and request and response put side by side. The

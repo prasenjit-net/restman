@@ -28,6 +28,7 @@ pub use certificate::ClientCertificate;
 pub use client::{Client, ClientOptions, Redirect, Response, SendError, Timings};
 pub use cookies::{CookieJar, StoredCookie};
 pub use data::{DataError, parse_data};
+pub use dynamic::NAMES as DYNAMIC_VARIABLES;
 pub use oauth2::{Token, TokenError, Tokens, request_token};
 pub use outline::{Outline, OutlineBody, OutlinePart, PartContent, outline};
 pub use plan::{Step, UnknownFolder, plan, step_for};

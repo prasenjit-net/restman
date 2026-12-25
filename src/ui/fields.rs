@@ -345,7 +345,7 @@ impl<'a> Table<'a> {
                 .rect_stroke(place, 0.0, ring, StrokeKind::Inside);
         }
         if !secret {
-            suggest::after(ui, id, &response, text, self.variables);
+            suggest::after(ui, id, &response, response.rect, text, self.variables);
         }
         changed |= response.changed();
         changed
@@ -498,7 +498,7 @@ pub(crate) fn labelled(
         };
         let response = ui.add(edit).labelled_by(label);
         if !hide {
-            suggest::after(ui, id, &response, text, variables);
+            suggest::after(ui, id, &response, response.rect, text, variables);
         }
         changed_here |= response.changed();
         changed = changed_here;
@@ -853,7 +853,12 @@ pub(crate) fn code(
             }
             let response = output.response.response.clone();
             if let Some(variables) = suggestions {
-                suggest::after(ui, id.with("text"), &response, text, variables);
+                let caret = output.cursor_range.map(|range| {
+                    let caret = output.galley.pos_from_cursor(range.primary);
+                    caret.translate(output.galley_pos.to_vec2())
+                });
+                let anchor = caret.unwrap_or(response.rect);
+                suggest::after(ui, id.with("text"), &response, anchor, text, variables);
             }
             theme::named(response, "Code").changed() || edited
         })

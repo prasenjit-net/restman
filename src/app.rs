@@ -543,23 +543,31 @@ impl RestmanApp {
             let scope = Variables::environment_scope(&open.file.document.content);
             Some(overlaid(scope, &open.session))
         };
-        let secrets = |id: Option<u64>| -> Vec<String> {
-            let open = id.and_then(|id| self.environment(id));
-            let values = open.map(|open| &open.file.document.content.values);
-            let secret = values
-                .into_iter()
-                .flatten()
-                .filter(|value| value.is_secret());
-            secret.map(|value| value.key.clone()).collect()
-        };
         let environment = scope(self.environment).unwrap_or_default();
-        let mut secret: std::collections::BTreeSet<String> =
-            secrets(self.environment).into_iter().collect();
-        // Globals only show through where the environment has no say.
+        let variables = self
+            .collection
+            .as_ref()
+            .map_or(&[][..], |open| &open.content().variable);
+        let collection = self.collection.as_ref().map_or_else(Scope::new, |open| {
+            overlaid(Variables::collection_scope(variables), &open.session)
+        });
+        let secrets = |id: Option<u64>| {
+            let open = id.and_then(|id| self.environment(id));
+            let values = open.map_or(&[][..], |open| &open.file.document.content.values);
+            let secret = values.iter().filter(|value| value.is_secret());
+            secret.map(|value| value.key.clone())
+        };
+        let in_collection = variables.iter().filter(|variable| variable.is_secret());
+        // A name is as secret as the value that is used for it.
+        let mut secret: BTreeSet<String> = secrets(self.environment).collect();
+        secret.extend(
+            in_collection
+                .map(|variable| variable.name().to_owned())
+                .filter(|name| !environment.contains_key(name)),
+        );
         secret.extend(
             secrets(Some(GLOBALS))
-                .into_iter()
-                .filter(|name| !environment.contains_key(name)),
+                .filter(|name| !environment.contains_key(name) && !collection.contains_key(name)),
         );
         Variables {
             secret,
@@ -568,10 +576,7 @@ impl RestmanApp {
                 .environment
                 .and_then(|id| self.environment(id)?.file.document.content.name.clone()),
             globals: scope(Some(GLOBALS)).unwrap_or_default(),
-            collection: self.collection.as_ref().map_or_else(Scope::new, |open| {
-                let scope = Variables::collection_scope(&open.content().variable);
-                overlaid(scope, &open.session)
-            }),
+            collection,
             ..Variables::default()
         }
     }

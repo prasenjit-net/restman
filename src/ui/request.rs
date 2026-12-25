@@ -222,7 +222,7 @@ fn field(
     let field_id = id.with("url");
     let typed = suggest::before(ui, field_id, &mut text, variables);
     let edit = TextEdit::singleline(&mut text)
-        .id(id.with("url"))
+        .id(field_id)
         .font(font)
         .frame(egui::Frame::new().inner_margin(vec2(11.0, 0.0)))
         .min_size(place.size())
@@ -232,7 +232,7 @@ fn field(
         .layouter(&mut layouter);
     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("url").max_rect(place));
     let field = theme::named(child.add(edit), "URL");
-    suggest::after(ui, field_id, &field, &text, variables);
+    suggest::after(ui, field_id, &field, field.rect, &text, variables);
     if field.changed() || typed {
         // The field drops line breaks; look at what was pasted.
         let pasted = ui.input(|input| {
