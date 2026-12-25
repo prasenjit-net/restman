@@ -107,7 +107,7 @@ pub enum SendError {
 #[derive(Default)]
 pub struct Client {
     options: ClientOptions,
-    cookies: CookieStore,
+    pub(crate) cookies: CookieStore,
     tls: Tls,
 }
 

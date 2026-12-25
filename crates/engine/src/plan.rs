@@ -10,8 +10,9 @@ pub struct Step<'a> {
     /// None when neither the request nor a parent sets any.
     pub auth: Option<&'a Auth>,
     pub behavior: Behavior,
-    /// Scripts that apply to this request, outermost first.
-    pub events: Vec<&'a Event>,
+    /// Scripts that apply to this request, outermost first, with the name of
+    /// the collection, folder or request each belongs to.
+    pub events: Vec<(&'a str, &'a Event)>,
 }
 
 impl Step<'_> {
@@ -34,7 +35,7 @@ pub fn plan<'a>(
         folders: Vec::new(),
         auth: collection.auth.as_ref(),
         behavior: Behavior::default(),
-        events: collection.event.iter().collect(),
+        events: owned_by(collection.name(), &collection.event).collect(),
         included: only.is_empty(),
     };
     context.behavior.overlay(&collection.extra);
@@ -50,12 +51,16 @@ pub fn plan<'a>(
     }
 }
 
+fn owned_by<'a>(name: &'a str, events: &'a [Event]) -> impl Iterator<Item = (&'a str, &'a Event)> {
+    events.iter().map(move |event| (name, event))
+}
+
 #[derive(Clone)]
 struct Context<'a> {
     folders: Vec<&'a str>,
     auth: Option<&'a Auth>,
     behavior: Behavior,
-    events: Vec<&'a Event>,
+    events: Vec<(&'a str, &'a Event)>,
     included: bool,
 }
 
@@ -86,7 +91,7 @@ impl<'a> Walk<'a, '_> {
                     inner.folders.push(item.name());
                     inner.auth = folder.auth.as_ref().or(context.auth);
                     inner.behavior.overlay(&folder.extra);
-                    inner.events.extend(&folder.event);
+                    inner.events.extend(owned_by(item.name(), &folder.event));
                     self.visit(&folder.item, &inner);
                 }
                 Item::Request(request) if included => {
@@ -97,7 +102,7 @@ impl<'a> Walk<'a, '_> {
                     let mut behavior = context.behavior.clone();
                     behavior.overlay(&request.extra);
                     let mut events = context.events.clone();
-                    events.extend(&request.event);
+                    events.extend(owned_by(item.name(), &request.event));
                     self.steps.push(Step {
                         item: request,
                         folders: context.folders.clone(),

@@ -287,7 +287,7 @@ async fn a_run_reports_every_request_and_stops_on_bail() {
     let mut variables = Variables::default();
     variables.environment.insert("who".into(), json!("me"));
     let mut options = RunOptions {
-        iterations: 2,
+        iterations: Some(2),
         ..Default::default()
     };
     let mut log = Vec::new();
@@ -295,17 +295,17 @@ async fn a_run_reports_every_request_and_stops_on_bail() {
         Event::IterationStarted { number, .. } => log.push(format!("#{number}")),
         Event::Received { response } => log.push(response.url.path().to_owned()),
         Event::Failed { failure } => log.push(failure.to_string()),
-        Event::RequestStarted { .. } | Event::Sending { .. } => {}
+        _ => {}
     })
     .await
     .unwrap();
     let error = "variable {{undefined}} in the host is not defined";
     assert_eq!(log, ["#1", "/me", error, "/", "#2", "/me", error, "/"]);
-    assert_eq!((summary.requests, summary.failed), (6, 2));
+    assert_eq!((summary.requests, summary.requests_failed), (6, 2));
 
     options.bail = true;
     let summary = run(&collection, &mut variables, &options, |_| {})
         .await
         .unwrap();
-    assert_eq!((summary.requests, summary.failed), (2, 1));
+    assert_eq!((summary.requests, summary.requests_failed), (2, 1));
 }

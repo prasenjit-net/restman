@@ -16,12 +16,15 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Send a collection's requests from the command line
+    /// Run a collection from the command line
     Run(Box<RunArgs>),
+    /// Show the license of the bundled Postman script sandbox
+    Licenses,
 }
 
-/// Exits with 0 when every request got a response, 1 when any failed, and 2
-/// when the run could not start. An HTTP error status counts as a response.
+/// Exits with 0 when everything passed, 1 when a request, test or script
+/// failed, and 2 when the run could not start. An HTTP error status is not a
+/// failure by itself; test for it in a script.
 #[derive(Debug, Args)]
 pub(crate) struct RunArgs {
     /// Postman v2.1 collection file
@@ -41,11 +44,29 @@ pub(crate) struct RunArgs {
     /// Run only this folder or request, by name or id; repeatable
     #[arg(long, value_name = "NAME")]
     pub(crate) folder: Vec<String>,
-    /// How many times to run the collection
-    #[arg(short = 'n', long, value_name = "N", default_value_t = 1,
+    /// Data file (JSON or CSV) with variables for each iteration
+    #[arg(short = 'd', long, value_name = "FILE")]
+    pub(crate) iteration_data: Option<PathBuf>,
+    /// How many times to run the collection [default: once, or once per data row]
+    #[arg(short = 'n', long, value_name = "N",
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
-    pub(crate) iteration_count: usize,
-    /// Stop at the first failed request
+    pub(crate) iteration_count: Option<usize>,
+    /// What to report, separated by commas
+    #[arg(short, long, value_enum, value_delimiter = ',', default_value = "cli")]
+    pub(crate) reporters: Vec<Reporter>,
+    /// File for the JSON report
+    #[arg(long, value_name = "FILE", default_value = "restman-report.json")]
+    pub(crate) reporter_json_export: PathBuf,
+    /// File for the JUnit report
+    #[arg(long, value_name = "FILE", default_value = "restman-report.xml")]
+    pub(crate) reporter_junit_export: PathBuf,
+    /// Save the environment as the run left it
+    #[arg(long, value_name = "FILE")]
+    pub(crate) export_environment: Option<PathBuf>,
+    /// Save the globals as the run left them
+    #[arg(long, value_name = "FILE")]
+    pub(crate) export_globals: Option<PathBuf>,
+    /// Stop after the first request with a failure
     #[arg(long)]
     pub(crate) bail: bool,
     /// Pause between requests, in milliseconds
@@ -54,6 +75,9 @@ pub(crate) struct RunArgs {
     /// Time limit for each request, in milliseconds
     #[arg(long, value_name = "MS")]
     pub(crate) timeout_request: Option<u64>,
+    /// Time limit for each script, in milliseconds; 0 for none
+    #[arg(long, value_name = "MS", default_value_t = 60_000)]
+    pub(crate) timeout_script: u64,
     /// Do not verify TLS certificates
     #[arg(short = 'k', long)]
     pub(crate) insecure: bool,
@@ -66,6 +90,16 @@ pub(crate) struct RunArgs {
     /// Also print response bodies
     #[arg(long)]
     pub(crate) verbose: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Reporter {
+    /// Progress and results in the terminal
+    Cli,
+    /// A JSON file laid out like Newman's
+    Json,
+    /// A JUnit XML file for CI systems
+    Junit,
 }
 
 fn key_value(text: &str) -> Result<(String, String), String> {
@@ -95,7 +129,8 @@ mod tests {
             panic!("expected the run command");
         };
         assert_eq!(args.env_var, [("a".to_owned(), "b=c".to_owned())]);
-        assert_eq!(args.iteration_count, 2);
+        assert_eq!(args.iteration_count, Some(2));
+        assert_eq!(args.reporters, [Reporter::Cli]);
         for bad in [
             &["run"][..],
             &["run", "a", "--env-var", "x"],
