@@ -344,7 +344,7 @@ fn tabs_follow_their_requests() {
         subjects(app),
         [Subject::Item(at(&[0])), Subject::Item(at(&[2]))]
     );
-    harness.run();
+    harness.run_steps(3);
 }
 
 #[test]
@@ -1762,4 +1762,151 @@ fn every_collection_is_searched_and_an_opened_one_is_in_view() {
     let orders = app.collections[1].id;
     let subject = &app.tab().unwrap().subject;
     assert_eq!(*subject, Subject::Item(Place::new(orders, vec![1, 0])));
+}
+
+#[test]
+fn deleting_can_be_undone() {
+    let server = Server::accepting();
+    let directory = tempfile::tempdir().unwrap();
+    let items = json!([
+        {"name": "A", "request": "{{base}}/a"},
+        {"name": "F", "description": "kept", "item": [
+            {"name": "B", "request": "{{base}}/b", "response": [{"name": "Example", "x": 1}]},
+            {"name": "G", "item": [{"name": "C", "request": "{{base}}/c"}]}]},
+        {"name": "D", "request": "{{base}}/d"}
+    ]);
+    let path = project(directory.path(), &server.url(), items);
+    let mut harness = opened(&path);
+    let content = |harness: &Harness<'_, RestmanApp>| {
+        harness.state().collections[0]
+            .file
+            .document
+            .to_json()
+            .unwrap()
+    };
+    let before = content(&harness);
+    click(&mut harness, "F");
+    click(&mut harness, "G");
+    choose(&mut harness, "D", "Open");
+    choose(&mut harness, "B", "Open");
+    command(&mut harness, Key::Enter);
+    wait_for_reply(&mut harness);
+    let app = harness.state_mut();
+    app.runner.scope = at(&[]);
+    app.runner.skipped.insert(vec![1, 1, 0]);
+
+    choose(&mut harness, "F", "Delete…");
+    click(&mut harness, "Delete");
+    assert!(harness.query_by_label("B").is_none());
+    assert_eq!(harness.state().tabs.len(), 1);
+    harness.run_steps(15);
+    screenshot(&mut harness, "undo");
+    harness.get_by_label("Deleted \u{201c}F\u{201d}");
+    click(&mut harness, "Undo");
+    assert_eq!(content(&harness), before);
+    harness.get_by_label("C");
+    let app = harness.state();
+    assert_eq!(app.tabs.len(), 2);
+    let tab = app.tab().unwrap();
+    assert_eq!(tab.subject, Subject::Item(at(&[1, 0])));
+    assert!(tab.reply.is_some(), "the response is still there");
+    assert!(app.runner.skipped.contains(&vec![1, 1, 0]));
+    assert!(app.deleted.is_empty());
+    assert!(harness.query_by_label("Undo").is_none());
+
+    // The offer ends with its message, or with the collection.
+    harness.hover_at(egui::pos2(600.0, 20.0));
+    let ctx = harness.ctx.clone();
+    harness.state_mut().apply(Command::Delete(at(&[0])), &ctx);
+    harness.run_steps(3);
+    harness.get_by_label("Undo");
+    let toast = harness.state_mut().toasts.last_mut().unwrap();
+    toast.shown -= Duration::from_secs(9);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Undo").is_none());
+    assert!(harness.state().deleted.is_empty());
+    harness.state_mut().apply(Command::Delete(at(&[0])), &ctx);
+    let close = Command::Discard(Next::CloseCollection(FIRST));
+    harness.state_mut().apply(close, &ctx);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Undo").is_none());
+}
+
+#[test]
+fn deletions_are_undone_in_any_order() {
+    let ctx = egui::Context::default();
+    let mut seed = 1_u64;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize % below
+    };
+    fn paths(items: &[Item], parent: &[usize], out: &mut Vec<ItemPath>) {
+        for (index, item) in items.iter().enumerate() {
+            let path = [parent, &[index]].concat();
+            if let Item::Folder(folder) = item {
+                paths(&folder.item, &path, out);
+            }
+            out.push(path);
+        }
+    }
+    let items = json!([
+        {"name": "A", "request": "a"}, {"name": "B", "request": "b"},
+        {"name": "F", "item": [
+            {"name": "C", "request": "c"}, {"name": "D", "request": "d"},
+            {"name": "G", "item": [{"name": "E", "request": "e"}, {"name": "H", "request": "h"}]}]},
+        {"name": "I", "request": "i"}, {"name": "J", "request": "j"}
+    ]);
+    let items: Vec<Item> = serde_json::from_value(items).unwrap();
+    for _ in 0..2000 {
+        let mut app = RestmanApp::default();
+        let mut collection = Collection::new("Test");
+        collection.item = items.clone();
+        let id = app.add_collection(OpenFile::new(collection));
+        for _ in 0..1 + random(5) {
+            let mut all = Vec::new();
+            paths(&app.collections[0].content().item, &[], &mut all);
+            if !all.is_empty() {
+                let path = all.swap_remove(random(all.len()));
+                app.apply(Command::Delete(Place::new(id, path)), &ctx);
+            }
+            if !app.deleted.is_empty() && random(4) == 0 {
+                let undo = app.deleted[random(app.deleted.len())].id;
+                app.apply(Command::UndoDelete(undo), &ctx);
+            }
+        }
+        while !app.deleted.is_empty() {
+            let undo = app.deleted[random(app.deleted.len())].id;
+            app.apply(Command::UndoDelete(undo), &ctx);
+        }
+        assert_eq!(app.error, None);
+        assert_eq!(app.collections[0].content().item, items);
+    }
+}
+
+#[test]
+fn undoing_follows_what_changed_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let request = |name: &str| json!({"name": name, "request": "u"});
+    let items = json!([request("A"), request("B"), request("C"), {"name": "F", "item": []}]);
+    let path = project(directory.path(), "http://h", items);
+    let mut app = RestmanApp::default();
+    app.open(path);
+    let ctx = egui::Context::default();
+    app.apply(Command::Delete(at(&[1])), &ctx);
+    // C, now where B was, goes into the folder, and a copy of A goes first.
+    let (from, to) = (vec![1], vec![2, 0]);
+    app.apply(
+        Command::Move {
+            collection: FIRST,
+            from,
+            to,
+        },
+        &ctx,
+    );
+    app.apply(Command::Duplicate(at(&[0])), &ctx);
+    let undo = app.deleted[0].id;
+    app.apply(Command::UndoDelete(undo), &ctx);
+    let content = app.collections[0].content();
+    let names: Vec<_> = content.item.iter().map(Item::name).collect();
+    assert_eq!(names, ["A", "A copy", "B", "F"]);
 }

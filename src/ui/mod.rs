@@ -23,6 +23,7 @@ mod wire;
 
 use crate::{
     app::{Command, RestmanApp, Subject, Tab, environment_name},
+    format::shortened,
     model::{Place, ancestors, item_at, item_at_mut},
     workspace::Layout as Panes,
 };
@@ -151,7 +152,7 @@ pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Co
         );
     }
     theme::lamp(ui);
-    toasts(app, &ctx, status.top());
+    toasts(app, &ctx, status.top(), commands);
 }
 
 /// Follow a grip; a double click goes back to the usual size.
@@ -316,17 +317,9 @@ fn status_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
     }
 }
 
-fn shortened(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
-        None => text.to_owned(),
-    }
-}
-
-fn toasts(app: &RestmanApp, ctx: &egui::Context, bottom: f32) {
-    use crate::app::Toast;
+fn toasts(app: &mut RestmanApp, ctx: &egui::Context, bottom: f32, commands: &mut Vec<Command>) {
     let mut offset = 0.0;
-    for (index, toast) in app.toasts.iter().enumerate().rev() {
+    for (index, toast) in app.toasts.iter_mut().enumerate().rev() {
         let age = toast.shown.elapsed();
         let arrived = (age.as_secs_f32() / 0.18).min(1.0);
         let window = ctx.content_rect();
@@ -334,27 +327,47 @@ fn toasts(app: &RestmanApp, ctx: &egui::Context, bottom: f32) {
             window.right() - 16.0 + 16.0 * (1.0 - arrived),
             bottom - 14.0 - offset,
         );
-        let shown = egui::Area::new(Id::unique(("toast", index)))
+        let mut deleted = app.deleted.iter().map(|deleted| deleted.id);
+        let undo = toast.undo.filter(|undo| deleted.any(|id| id == *undo));
+        // Not its position in the list: a button must stay the same while clicked.
+        let id = match toast.undo {
+            Some(undo) => Id::unique(("undo", undo)),
+            None => Id::unique(("toast", index)),
+        };
+        let shown = egui::Area::new(id)
             .order(Order::Tooltip)
-            .interactable(false)
+            .interactable(undo.is_some())
             .pivot(Align2::RIGHT_BOTTOM)
             .fixed_pos(place)
             .show(ctx, |ui| {
                 ui.multiply_opacity(arrived);
                 let frame = theme::floating(Margin::symmetric(14, 9)).corner_radius(7);
                 let response = frame.show(ui, |ui| {
-                    ui.set_max_width(360.0);
-                    ui.add(Label::new(&toast.text).wrap_mode(egui::TextWrapMode::Extend));
+                    ui.set_max_width(420.0);
+                    ui.horizontal(|ui| {
+                        ui.add(Label::new(&toast.text).wrap_mode(egui::TextWrapMode::Extend));
+                        if let Some(undo) = undo {
+                            ui.add_space(6.0);
+                            if ui.button("Undo").clicked() {
+                                commands.push(Command::UndoDelete(undo));
+                            }
+                        }
+                    });
                 });
                 let rect = response.response.rect;
                 let edge = rect.with_max_x(rect.left() + 3.0).shrink2(vec2(0.0, 4.0));
                 ui.painter().rect_filled(edge, 1.5, colors().accent);
             });
-        offset += shown.response.rect.height() + 8.0;
+        let rect = shown.response.rect;
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        if undo.is_some() && pointer.is_some_and(|pointer| rect.contains(pointer)) {
+            toast.held = Some(std::time::Instant::now());
+        }
+        offset += rect.height() + 8.0;
         if arrived < 1.0 {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(Toast::DURATION.saturating_sub(age));
+            ctx.request_repaint_after(toast.left());
         }
     }
 }

@@ -55,6 +55,8 @@ The light theme, with an environment's values and the console open:
   program changed the file meanwhile, you are asked first.
 - Variables set by scripts last until you close the app. They stay out of your
   files unless you choose Keep in the environment or collection editor.
+- After deleting a request or folder, Undo in the message puts it back where it was.
+  The message stays for eight seconds.
 - Clicking a request opens a preview, which the next click replaces. Editing,
   sending or double-clicking keeps it open.
 - File > Run collection, or Run folder in a folder's menu, sends many requests in

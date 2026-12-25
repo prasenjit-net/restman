@@ -1,9 +1,10 @@
 use crate::{
     files::{OpenFile, Stored},
+    format::shortened,
     history::History,
     model::{
-        ItemPath, Place, inherited_auth, insert_item, item_at, item_at_mut, move_item,
-        path_after_insert, path_after_move, path_after_remove, remove_item,
+        Change, ItemPath, Place, inherited_auth, insert_item, item_at, item_at_mut, move_item,
+        remove_item,
     },
     run::{News, Runner, State, working_dir},
     sender::{self, Background, Changes, ConsoleLine, Exchange, Job, Origin, Pending, Poll},
@@ -25,6 +26,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+
+pub(crate) use deleted::Deleted;
 
 /// Variables set by scripts. They apply until the app closes and only reach a
 /// file when the user says so, since they are often access tokens.
@@ -170,10 +173,40 @@ pub(crate) struct Finder {
 pub(crate) struct Toast {
     pub(crate) text: String,
     pub(crate) shown: Instant,
+    /// The deleted item it offers to put back.
+    pub(crate) undo: Option<u64>,
+    /// When the pointer was last on it.
+    pub(crate) held: Option<Instant>,
+}
+
+impl Default for Toast {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            shown: Instant::now(),
+            undo: None,
+            held: None,
+        }
+    }
 }
 
 impl Toast {
-    pub(crate) const DURATION: Duration = Duration::from_millis(2200);
+    const DURATION: Duration = Duration::from_millis(2200);
+    /// Long enough to notice a mistake.
+    const UNDO_DURATION: Duration = Duration::from_secs(8);
+
+    /// How long it is still to be seen.
+    pub(crate) fn left(&self) -> Duration {
+        let duration = match self.undo {
+            Some(_) => Self::UNDO_DURATION,
+            None => Self::DURATION,
+        };
+        let left = duration.saturating_sub(self.shown.elapsed());
+        // It does not go away from under the pointer.
+        left.max(self.held.map_or(Duration::ZERO, |held| {
+            Self::DURATION.saturating_sub(held.elapsed())
+        }))
+    }
 }
 
 pub(crate) struct Tab {
@@ -249,6 +282,8 @@ pub(crate) struct RestmanApp {
     pub(crate) squeezed: bool,
     pub(crate) finder: Option<Finder>,
     pub(crate) toasts: Vec<Toast>,
+    /// In the order of the tree.
+    pub(crate) deleted: Vec<Deleted>,
     pub(crate) target: Target,
     pub(crate) preview: Option<Preview>,
     pub(crate) history: History,
@@ -295,6 +330,7 @@ pub(crate) enum Command {
     Duplicate(Place),
     AskDelete(Place),
     Delete(Place),
+    UndoDelete(u64),
     Move {
         collection: u64,
         from: ItemPath,
@@ -396,6 +432,7 @@ impl Default for RestmanApp {
             squeezed: false,
             finder: None,
             toasts: Vec::new(),
+            deleted: Vec::new(),
             target: Target::Curl,
             preview: None,
             history: History::default(),
@@ -593,6 +630,7 @@ impl RestmanApp {
         if runs {
             self.runner = Runner::default();
         }
+        self.deleted.retain(|deleted| !deleted.is_in(id));
     }
 
     pub(crate) fn collection(&self, id: u64) -> Option<&OpenCollection> {
@@ -837,12 +875,15 @@ impl RestmanApp {
     }
 
     fn close_tab(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            self.tabs.remove(index);
-            if self.active > index || self.active >= self.tabs.len() {
-                self.active = self.active.saturating_sub(1);
-            }
+        self.take_tab(index);
+    }
+
+    fn take_tab(&mut self, index: usize) -> Option<Tab> {
+        let tab = (index < self.tabs.len()).then(|| self.tabs.remove(index))?;
+        if self.active > index || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
         }
+        Some(tab)
     }
 
     fn keep_tabs(&mut self, keep: impl Fn(&Subject) -> bool) {
@@ -853,8 +894,10 @@ impl RestmanApp {
         }
     }
 
-    /// Follow a change to a collection's tree; None means the item is gone.
-    fn remap(&mut self, collection: u64, new_path: impl Fn(&[usize]) -> Option<ItemPath>) {
+    /// Follow a change to a collection's tree.
+    fn remap(&mut self, collection: u64, change: &Change) {
+        let new_path = |path: &[usize]| change.path(path);
+        self.follow(collection, change);
         for index in (0..self.tabs.len()).rev() {
             let Subject::Item(place) = &mut self.tabs[index].subject else {
                 continue;
@@ -891,7 +934,7 @@ impl RestmanApp {
         if !insert_item(&mut open.content_mut().item, at, item) {
             return;
         }
-        self.remap(place.collection, |path| Some(path_after_insert(path, at)));
+        self.remap(place.collection, &Change::Insert(at));
         if let Some(open) = self.collection_mut(place.collection) {
             open.collapsed = false;
             for depth in 1..at.len() {
@@ -1058,7 +1101,7 @@ impl RestmanApp {
     fn toast(&mut self, text: String) {
         self.toasts.push(Toast {
             text,
-            shown: Instant::now(),
+            ..Toast::default()
         });
     }
 
@@ -1469,14 +1512,11 @@ impl RestmanApp {
                 }
             }
             Command::AskDelete(place) => self.dialog = Some(Dialog::Delete(place)),
-            Command::Delete(Place { collection, path }) => {
+            Command::Delete(place) => {
                 self.dialog = None;
-                if let Some(open) = self.collection_mut(collection)
-                    && remove_item(&mut open.content_mut().item, &path).is_some()
-                {
-                    self.remap(collection, |other| path_after_remove(other, &path));
-                }
+                self.delete(place);
             }
+            Command::UndoDelete(id) => self.undo_delete(id),
             Command::Move {
                 collection,
                 from,
@@ -1487,9 +1527,8 @@ impl RestmanApp {
                         move_item(&mut open.file.document.content.item, &from, &to)
                 {
                     open.file.dirty = true;
-                    self.remap(collection, |path| {
-                        Some(path_after_move(path, &from, &target))
-                    });
+                    let (from, target) = (&from, &target);
+                    self.remap(collection, &Change::Move { from, target });
                 }
             }
             Command::Send if self.tab().is_some_and(|tab| tab.subject == Subject::Runner) => {
@@ -1761,8 +1800,8 @@ impl RestmanApp {
         if self.dialog.is_none() && self.finder.is_none() {
             commands.extend(self.shortcut(ui));
         }
-        self.toasts
-            .retain(|toast| toast.shown.elapsed() < Toast::DURATION);
+        self.toasts.retain(|toast| !toast.left().is_zero());
+        self.forget_deleted();
         self.update_preview();
         ui::workbench(self, ui, &mut commands);
         if !commands.is_empty() {
@@ -1959,5 +1998,6 @@ fn json_dialog(kind: &str) -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter(kind, &["json"])
 }
 
+mod deleted;
 #[cfg(test)]
 mod tests;

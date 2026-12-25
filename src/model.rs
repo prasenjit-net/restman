@@ -6,7 +6,7 @@ use std::collections::HashSet;
 pub(crate) type ItemPath = Vec<usize>;
 
 /// An item in one of the open collections; the empty path is the collection.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     /// The collection's id. No collection has the default, 0.
     pub(crate) collection: u64,
@@ -234,6 +234,36 @@ pub(crate) fn path_after_move(path: &[usize], from: &[usize], target: &[usize]) 
     match path_after_remove(path, from) {
         None => [target, &path[from.len()..]].concat(),
         Some(path) => path_after_insert(&path, target),
+    }
+}
+
+/// What happened to a collection's tree.
+pub(crate) enum Change<'a> {
+    Insert(&'a [usize]),
+    Remove(&'a [usize]),
+    Move {
+        from: &'a [usize],
+        target: &'a [usize],
+    },
+}
+
+impl Change<'_> {
+    /// Where the item at `path` is now; None if it is gone.
+    pub(crate) fn path(&self, path: &[usize]) -> Option<ItemPath> {
+        match self {
+            Self::Insert(at) => Some(path_after_insert(path, at)),
+            Self::Remove(at) => path_after_remove(path, at),
+            Self::Move { from, target } => Some(path_after_move(path, from, target)),
+        }
+    }
+
+    /// Where something that was in front of the item at `path` belongs now. It
+    /// stays when that item goes away.
+    pub(crate) fn gap(&self, path: &[usize]) -> ItemPath {
+        match self {
+            Self::Move { from, target } if path == *from => path_after_insert(path, target),
+            _ => self.path(path).unwrap_or_else(|| path.to_vec()),
+        }
     }
 }
 
