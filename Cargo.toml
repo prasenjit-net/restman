@@ -24,13 +24,14 @@ assets = [
 ]
 
 [workspace]
-members = ["xtask", "crates/collection", "crates/engine", "crates/store", "crates/test-server"]
+members = ["xtask", "crates/collection", "crates/engine", "crates/sandbox", "crates/store", "crates/test-server"]
 default-members = ["."]
 resolver = "3"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 eframe = "0.38"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 rfd = "0.15"
 restman-collection = { path = "crates/collection" }
 restman-engine = { path = "crates/engine" }
@@ -45,3 +46,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 restman-test-server = { path = "crates/test-server" }
 tempfile = "3"
 egui_kittest = { version = "0.38", features = ["wgpu"] }
+
+# Unoptimized, the script engine takes seconds to load Postman's libraries.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

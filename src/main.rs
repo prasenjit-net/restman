@@ -3,6 +3,7 @@ mod bootstrap;
 mod cli;
 mod model;
 mod platform;
+mod report;
 mod runner;
 mod ui;
 
@@ -11,8 +12,13 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let cli = cli::Cli::parse();
-    if let Some(cli::Command::Run(args)) = cli.command {
-        return runner::run(&args);
+    match cli.command {
+        Some(cli::Command::Run(args)) => return runner::run(&args),
+        Some(cli::Command::Licenses) => {
+            println!("{}", restman_engine::SANDBOX_LICENSE);
+            return ExitCode::SUCCESS;
+        }
+        None => {}
     }
     match bootstrap::run(cli.collection) {
         Ok(()) => ExitCode::SUCCESS,

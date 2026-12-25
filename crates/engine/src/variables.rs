@@ -14,6 +14,8 @@ pub struct Variables {
     pub local: Scope,
     pub data: Scope,
     pub environment: Scope,
+    /// Shown to scripts as `pm.environment.name`.
+    pub environment_name: Option<String>,
     pub collection: Scope,
     pub globals: Scope,
 }
@@ -129,6 +131,7 @@ mod tests {
             local: scope(&[("a", json!("local"))]),
             data: scope(&[("a", json!("data")), ("b", json!("data"))]),
             environment: scope(&[("b", json!("env")), ("host", json!("{{sub}}.test"))]),
+            environment_name: None,
             collection: scope(&[
                 ("sub", json!("api")),
                 ("n", json!(3)),

@@ -1,20 +1,24 @@
 //! `restman run`: a collection run printed to the terminal.
-use crate::cli::RunArgs;
-use restman_collection::Environment;
+use crate::{
+    cli::{Reporter, RunArgs},
+    report::Report,
+};
+use restman_collection::{Document, Environment, EnvironmentValue};
 use restman_engine::{
-    ClientOptions, Event, RunOptions, Scope, Summary, Variables, plan, run as run_engine,
+    ClientOptions, Event, RunOptions, Scope, Summary, Variables, parse_data, run as run_engine,
 };
 use serde_json::Value;
 use std::{
+    fs,
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
 
 pub(crate) fn run(args: &RunArgs) -> ExitCode {
     match execute(args) {
-        Ok(summary) if summary.failed == 0 => ExitCode::SUCCESS,
+        Ok(summary) if summary.failures() == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(message) => {
             eprintln!("restman: {message}");
@@ -27,11 +31,21 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
     let collection = restman_store::load_collection(&args.collection)
         .map_err(|error| error.to_string())?
         .content;
+    let environment = load(args.environment.as_deref())?;
+    let globals = load(args.globals.as_deref())?;
     let mut variables = Variables {
-        environment: scope(args.environment.as_ref(), &args.env_var)?,
-        globals: scope(args.globals.as_ref(), &args.global_var)?,
+        environment: scope(&environment, &args.env_var),
+        environment_name: environment.content.name.clone(),
+        globals: scope(&globals, &args.global_var),
         collection: Variables::collection_scope(&collection.variable),
         ..Variables::default()
+    };
+    let data = match &args.iteration_data {
+        None => Vec::new(),
+        Some(path) => fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| parse_data(&text).map_err(|error| error.to_string()))
+            .map_err(|error| format!("cannot use {}: {error}", path.display()))?,
     };
     let options = RunOptions {
         client: ClientOptions {
@@ -40,56 +54,100 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
             timeout: args.timeout_request.map(Duration::from_millis),
         },
         iterations: args.iteration_count,
+        data,
         folders: args.folder.clone(),
         bail: args.bail,
         delay: Duration::from_millis(args.delay_request),
+        script_timeout: (args.timeout_script > 0)
+            .then(|| Duration::from_millis(args.timeout_script)),
         working_dir: args
             .working_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".")),
     };
-    let steps = plan(&collection, &options.folders).map_err(|error| error.to_string())?;
-    // A green run must not suggest that tests passed when none were executed.
-    let scripts = steps
-        .iter()
-        .flat_map(|step| &step.events)
-        .filter(|event| !event.disabled)
-        .filter_map(|event| event.script.as_ref())
-        .any(|script| !script.source().trim().is_empty());
-    if scripts {
-        eprintln!("restman: warning: scripts and tests in this collection are not run yet");
-    }
-    drop(steps);
 
-    let mut printer = Printer::new(args.verbose);
-    printer.title(collection.name());
+    let mut printer = args
+        .reporters
+        .contains(&Reporter::Cli)
+        .then(|| Printer::new(args.verbose));
+    if let Some(printer) = &mut printer {
+        printer.title(collection.name());
+    }
+    let mut report = Report::new(collection.name());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start: {error}"))?;
     let summary = runtime
         .block_on(run_engine(&collection, &mut variables, &options, |event| {
-            printer.event(&event);
+            report.event(&event);
+            if let Some(printer) = &mut printer {
+                printer.event(&event);
+            }
         }))
         .map_err(|error| error.to_string())?;
-    printer.summary(&summary);
+    if let Some(printer) = &mut printer {
+        printer.summary(&summary);
+    }
+
+    let write = |path: &Path, text: String| {
+        fs::write(path, text).map_err(|error| format!("cannot write {}: {error}", path.display()))
+    };
+    if args.reporters.contains(&Reporter::Json) {
+        write(&args.reporter_json_export, report.json(&summary))?;
+    }
+    if args.reporters.contains(&Reporter::Junit) {
+        write(&args.reporter_junit_export, report.junit(&summary))?;
+    }
+    for (path, document, scope) in [
+        (
+            &args.export_environment,
+            environment,
+            &variables.environment,
+        ),
+        (&args.export_globals, globals, &variables.globals),
+    ] {
+        if let Some(path) = path {
+            restman_store::save_environment(path, &with_values(document, scope))
+                .map_err(|error| error.to_string())?;
+        }
+    }
     Ok(summary)
 }
 
-fn scope(file: Option<&PathBuf>, overrides: &[(String, String)]) -> Result<Scope, String> {
-    let environment = match file {
-        Some(path) => {
-            restman_store::load_environment(path)
-                .map_err(|error| error.to_string())?
-                .content
-        }
-        None => Environment::default(),
-    };
-    let mut scope = Variables::environment_scope(&environment);
+fn load(path: Option<&Path>) -> Result<Document<Environment>, String> {
+    match path {
+        Some(path) => restman_store::load_environment(path).map_err(|error| error.to_string()),
+        None => Ok(Document::new(Environment::default())),
+    }
+}
+
+fn scope(document: &Document<Environment>, overrides: &[(String, String)]) -> Scope {
+    let mut scope = Variables::environment_scope(&document.content);
     for (key, value) in overrides {
         scope.insert(key.clone(), Value::String(value.clone()));
     }
-    Ok(scope)
+    scope
+}
+
+/// Bring a file's variables up to date, leaving disabled ones and everything
+/// else about the file alone.
+fn with_values(mut document: Document<Environment>, scope: &Scope) -> Document<Environment> {
+    let values = &mut document.content.values;
+    values.retain(|value| !value.is_enabled() || scope.contains_key(&value.key));
+    let mut added: Vec<_> = scope.iter().collect();
+    for value in values.iter_mut().filter(|value| value.is_enabled()) {
+        added.retain(|(key, _)| **key != value.key);
+        value.value = scope.get(&value.key).cloned();
+    }
+    added.sort_by_key(|(key, _)| *key);
+    values.extend(added.into_iter().map(|(key, value)| EnvironmentValue {
+        key: key.clone(),
+        value: Some(value.clone()),
+        enabled: Some(true),
+        ..EnvironmentValue::default()
+    }));
+    document
 }
 
 struct Printer {
@@ -97,6 +155,9 @@ struct Printer {
     color: bool,
     verbose: bool,
     folders: Vec<String>,
+    /// The request being run, for the list of failures.
+    current: String,
+    failures: Vec<String>,
 }
 
 const BOLD: &str = "1";
@@ -114,6 +175,8 @@ impl Printer {
             color,
             verbose,
             folders: Vec::new(),
+            current: String::new(),
+            failures: Vec::new(),
         }
     }
 
@@ -153,6 +216,7 @@ impl Printer {
                     }
                 }
                 self.line(&format!("\n→ {}", step.name()));
+                self.current = step.name().to_owned();
             }
             Event::Sending { request } => {
                 self.line(&format!("  {} {}", request.method, request.url));
@@ -190,38 +254,106 @@ impl Printer {
                     self.line(&body);
                 }
             }
-            Event::Failed { failure } => {
-                let text = self.paint(RED, &format!("failed: {failure}"));
+            Event::Failed { failure } => self.failure("request failed", &failure.to_string()),
+            Event::ScriptFailed { listen, failure } => {
+                self.failure(&format!("{listen} script failed"), &failure.to_string());
+            }
+            Event::Test { assertion } => match &assertion.failure {
+                Some(failure) => self.failure(&assertion.name, &failure.message),
+                None => {
+                    let (mark, style) = if assertion.skipped {
+                        ("- skipped:", DIM)
+                    } else {
+                        ("✓", GREEN)
+                    };
+                    let mark = self.paint(style, mark);
+                    self.line(&format!("  {mark} {}", assertion.name));
+                }
+            },
+            Event::Skipped => {
+                let text = self.paint(DIM, "skipped by script");
                 self.line(&format!("  {text}"));
             }
+            Event::Console { level, text } => {
+                let style = match *level {
+                    "error" => RED,
+                    "warn" => YELLOW,
+                    _ => DIM,
+                };
+                for line in text.lines() {
+                    let line = self.paint(style, &format!("│ {line}"));
+                    self.line(&format!("  {line}"));
+                }
+            }
+            Event::ScriptRequest { request, outcome } => {
+                let line = format!("{} {}", request.method, request.url);
+                match outcome {
+                    Ok(response) => {
+                        let text = format!("↳ {line} {} {}", response.status, response.reason);
+                        let text = self.paint(DIM, text.trim_end());
+                        self.line(&format!("  {text}"));
+                    }
+                    Err(error) => {
+                        self.failure(&format!("script request {line} failed"), &error.to_string());
+                    }
+                }
+            }
+            Event::RequestFinished => {}
         }
     }
 
+    /// Print a failure now and again, numbered, after the run.
+    fn failure(&mut self, what: &str, message: &str) {
+        self.failures
+            .push(format!("{} · {what}: {message}", self.current));
+        let number = self.failures.len();
+        let text = self.paint(RED, &format!("✗ {number}. {what}: {message}"));
+        self.line(&format!("  {text}"));
+    }
+
     fn summary(&mut self, summary: &Summary) {
-        let plural = |count: usize, noun: &str| match count {
+        self.line("");
+        let count = |count: usize, noun: &str| match count {
             1 => format!("1 {noun}"),
             _ => format!("{count} {noun}s"),
         };
-        let answered = summary.requests - summary.failed;
-        let failed = format!("{} failed", summary.failed);
-        let failed = self.paint(if summary.failed > 0 { RED } else { GREEN }, &failed);
+        for (total, failed, noun) in [
+            (summary.requests, summary.requests_failed, "request"),
+            (summary.tests, summary.tests_failed, "test"),
+        ] {
+            let failed_text = format!("{failed} failed");
+            let failed_text = self.paint(if failed > 0 { RED } else { GREEN }, &failed_text);
+            self.line(&format!("{}, {failed_text}", count(total, noun)));
+        }
+        if summary.tests_skipped > 0 {
+            self.line(&format!("{} skipped", count(summary.tests_skipped, "test")));
+        }
+        if summary.scripts_failed > 0 {
+            let text = count(summary.scripts_failed, "script error");
+            let text = self.paint(RED, &text);
+            self.line(&text);
+        }
         let mut text = format!(
-            "\n{}, {failed}, {} received in {}",
-            plural(summary.requests, "request"),
+            "{} received in {}",
             bytes(summary.received),
             millis(summary.duration)
         );
         if summary.iterations > 1 {
-            text.push_str(&format!(
-                " over {}",
-                plural(summary.iterations, "iteration")
-            ));
+            text.push_str(&format!(" over {} iterations", summary.iterations));
         }
+        let answered = summary.requests - summary.requests_failed;
         if answered > 0 {
             let average = summary.response_time.div_f64(answered as f64);
-            text.push_str(&format!(" (average response {})", millis(average)));
+            text.push_str(&format!(", average response {}", millis(average)));
         }
         self.line(&text);
+        if !self.failures.is_empty() {
+            self.line("\nFailures:");
+            for (index, failure) in std::mem::take(&mut self.failures).iter().enumerate() {
+                let failure = failure.replace('\n', "\n     ");
+                self.line(&format!("{:>3}. {failure}", index + 1));
+            }
+        }
     }
 }
 

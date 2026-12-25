@@ -1,0 +1,167 @@
+//! Cookies as Postman's sandbox sees them: a tough-cookie store.
+use cookie_store::{Cookie, CookieDomain, CookieExpiration, CookieStore};
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+
+/// The cookies that apply to a URL, for `pm.cookies`.
+pub(crate) fn for_url(store: &CookieStore, url: &url::Url) -> Value {
+    store
+        .matches(url)
+        .into_iter()
+        .map(|cookie| {
+            json!({
+                "name": cookie.name(),
+                "value": cookie.value(),
+                "domain": domain(cookie),
+                "path": &*cookie.path,
+                "secure": cookie.secure() == Some(true),
+                "httpOnly": cookie.http_only() == Some(true),
+                "hostOnly": matches!(cookie.domain, CookieDomain::HostOnly(_)),
+                "session": !cookie.is_persistent(),
+            })
+        })
+        .collect()
+}
+
+/// Run a method of tough-cookie's `Store` class.
+pub(crate) fn call(
+    store: &mut CookieStore,
+    method: &str,
+    arguments: &[Value],
+) -> Result<Value, String> {
+    let text = |index: usize| arguments.get(index).and_then(Value::as_str);
+    let select = |store: &CookieStore, wanted: &dyn Fn(&Cookie) -> bool| -> Vec<Value> {
+        store
+            .iter_unexpired()
+            .filter(|cookie| wanted(cookie))
+            .map(to_json)
+            .collect()
+    };
+    let matches_path = |cookie: &Cookie, path: Option<&str>| match path {
+        None => true,
+        Some(path) => covers(&cookie.path, path),
+    };
+    match method {
+        "findCookie" => {
+            let found = select(store, &|cookie| {
+                Some(domain(cookie).as_str()) == text(0)
+                    && Some(&*cookie.path) == text(1)
+                    && Some(cookie.name()) == text(2)
+            });
+            Ok(found.into_iter().next().unwrap_or_default())
+        }
+        "findCookies" => {
+            let host = text(0).unwrap_or_default();
+            Ok(select(store, &|cookie| {
+                let domain = domain(cookie);
+                let inside = host
+                    .strip_suffix(domain.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+                inside && matches_path(cookie, text(1))
+            })
+            .into())
+        }
+        "getAllCookies" => Ok(select(store, &|_| true).into()),
+        "putCookie" => put(store, arguments.first()),
+        "updateCookie" => put(store, arguments.get(1)),
+        "removeCookie" => {
+            if let (Some(domain), Some(path), Some(name)) = (text(0), text(1), text(2)) {
+                store.remove(domain, path, name);
+            }
+            Ok(Value::Null)
+        }
+        "removeCookies" => {
+            let doomed: Vec<_> = store
+                .iter_any()
+                .filter(|cookie| Some(domain(cookie).as_str()) == text(0))
+                .filter(|cookie| text(1).is_none_or(|path| &*cookie.path == path))
+                .map(|cookie| {
+                    (
+                        domain(cookie),
+                        cookie.path.to_string(),
+                        cookie.name().to_owned(),
+                    )
+                })
+                .collect();
+            for (domain, path, name) in doomed {
+                store.remove(&domain, &path, &name);
+            }
+            Ok(Value::Null)
+        }
+        "removeAllCookies" => {
+            store.clear();
+            Ok(Value::Null)
+        }
+        other => Err(format!("CookieStore: invalid method name '{other}'")),
+    }
+}
+
+fn domain(cookie: &Cookie) -> String {
+    cookie.domain.as_cow().unwrap_or_default().into_owned()
+}
+
+fn covers(cookie_path: &str, path: &str) -> bool {
+    path.strip_prefix(cookie_path)
+        .is_some_and(|rest| rest.is_empty() || cookie_path.ends_with('/') || rest.starts_with('/'))
+}
+
+fn to_json(cookie: &Cookie) -> Value {
+    let expires = match &cookie.expires {
+        CookieExpiration::AtUtc(at) => at.format(&Rfc3339).ok(),
+        CookieExpiration::SessionEnd => None,
+    };
+    json!({
+        "key": cookie.name(),
+        "value": cookie.value(),
+        "domain": domain(cookie),
+        "path": &*cookie.path,
+        "expires": expires.unwrap_or_else(|| "Infinity".into()),
+        "secure": cookie.secure() == Some(true),
+        "httpOnly": cookie.http_only() == Some(true),
+        "hostOnly": matches!(cookie.domain, CookieDomain::HostOnly(_)),
+    })
+}
+
+/// Store a tough-cookie JSON object by way of the equivalent `Set-Cookie`.
+fn put(store: &mut CookieStore, cookie: Option<&Value>) -> Result<Value, String> {
+    let cookie = cookie.ok_or("CookieStore: no cookie given")?;
+    let field = |name: &str| cookie.get(name).and_then(Value::as_str);
+    let flag = |name: &str| cookie.get(name).and_then(Value::as_bool) == Some(true);
+    let (name, value) = (
+        field("key").unwrap_or_default(),
+        field("value").unwrap_or_default(),
+    );
+    let (domain, path) = (
+        field("domain").unwrap_or_default(),
+        field("path").unwrap_or("/"),
+    );
+    let mut header = format!("{name}={value}; Path={path}");
+    if !flag("hostOnly") {
+        header.push_str(&format!("; Domain={domain}"));
+    }
+    if flag("secure") {
+        header.push_str("; Secure");
+    }
+    if flag("httpOnly") {
+        header.push_str("; HttpOnly");
+    }
+    if let Some(age) = cookie.get("maxAge").and_then(Value::as_i64) {
+        header.push_str(&format!("; Max-Age={age}"));
+    } else if let Some(at) = field("expires").and_then(|text| text.parse::<jiff::Timestamp>().ok())
+    {
+        header.push_str(&format!(
+            "; Expires={}",
+            at.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        ));
+    }
+    let scheme = if flag("secure") { "https" } else { "http" };
+    let url = format!("{scheme}://{domain}{path}");
+    let invalid = |reason: String| format!("CookieStore: cannot store \"{name}\": {reason}");
+    let url = url
+        .parse()
+        .map_err(|error: url::ParseError| invalid(error.to_string()))?;
+    store
+        .parse(&header, &url)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(Value::Null)
+}

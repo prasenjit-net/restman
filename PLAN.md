@@ -30,7 +30,7 @@ in Rust that behaves like Postman's.
 | `crates/collection` | Collection and environment model; no I/O |
 | `crates/store` | Loading and atomic saving |
 | `crates/engine` | Variables, auth, bodies, HTTP, run loop |
-| `crates/sandbox` | JavaScript runtime and the `pm.*` API (milestone 3) |
+| `crates/sandbox` | JavaScript runtime and the `pm.*` API |
 | `crates/test-server` | Recording HTTP server used by tests |
 | `src` | Desktop app and command line |
 | `xtask`, `packaging` | Bundling, version bumps, installers |
@@ -47,7 +47,7 @@ window that browses a collection; build, packaging and CI helpers.
 Variables, all body types, No Auth, Basic, Bearer and API key, redirects,
 cookies, compression, timeouts, TLS, and `restman run`.
 
-### 3. Scripts and full runner
+### 3. Scripts and full runner — done
 
 - Pre-request and test scripts: collection, then folder, then request.
 - `pm.test`, `pm.expect`, `pm.response`, variable scopes, `pm.sendRequest`,
