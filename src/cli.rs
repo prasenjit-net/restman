@@ -1,75 +1,108 @@
-//! Command-line arguments. Pure parsing, so every rule is testable.
-use std::{ffi::OsString, path::PathBuf};
+//! Command-line arguments. Option names follow Newman where it has them.
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Invocation {
-    Help,
-    Version,
-    /// Start the desktop app, optionally with a collection.
-    Open(Option<PathBuf>),
-    Invalid(String),
+/// A native API client for Postman collections.
+///
+/// Without a command, opens the desktop app.
+#[derive(Debug, Parser)]
+#[command(version, args_conflicts_with_subcommands = true)]
+pub(crate) struct Cli {
+    /// Postman v2.1 collection to open in the desktop app
+    pub(crate) collection: Option<PathBuf>,
+    #[command(subcommand)]
+    pub(crate) command: Option<Command>,
 }
 
-pub(crate) const USAGE: &str = "\
-Usage: restman [OPTIONS] [COLLECTION]
+#[derive(Debug, Subcommand)]
+pub(crate) enum Command {
+    /// Send a collection's requests from the command line
+    Run(Box<RunArgs>),
+}
 
-Opens the desktop app, with COLLECTION (a Postman v2.1 JSON file) if given.
+/// Exits with 0 when every request got a response, 1 when any failed, and 2
+/// when the run could not start. An HTTP error status counts as a response.
+#[derive(Debug, Args)]
+pub(crate) struct RunArgs {
+    /// Postman v2.1 collection file
+    pub(crate) collection: PathBuf,
+    /// Environment file
+    #[arg(short, long, value_name = "FILE")]
+    pub(crate) environment: Option<PathBuf>,
+    /// Globals file
+    #[arg(short, long, value_name = "FILE")]
+    pub(crate) globals: Option<PathBuf>,
+    /// Set an environment variable; repeatable
+    #[arg(long, value_name = "KEY=VALUE", value_parser = key_value)]
+    pub(crate) env_var: Vec<(String, String)>,
+    /// Set a global variable; repeatable
+    #[arg(long, value_name = "KEY=VALUE", value_parser = key_value)]
+    pub(crate) global_var: Vec<(String, String)>,
+    /// Run only this folder or request, by name or id; repeatable
+    #[arg(long, value_name = "NAME")]
+    pub(crate) folder: Vec<String>,
+    /// How many times to run the collection
+    #[arg(short = 'n', long, value_name = "N", default_value_t = 1,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    pub(crate) iteration_count: usize,
+    /// Stop at the first failed request
+    #[arg(long)]
+    pub(crate) bail: bool,
+    /// Pause between requests, in milliseconds
+    #[arg(long, value_name = "MS", default_value_t = 0)]
+    pub(crate) delay_request: u64,
+    /// Time limit for each request, in milliseconds
+    #[arg(long, value_name = "MS")]
+    pub(crate) timeout_request: Option<u64>,
+    /// Do not verify TLS certificates
+    #[arg(short = 'k', long)]
+    pub(crate) insecure: bool,
+    /// Return redirect responses instead of following them
+    #[arg(long)]
+    pub(crate) ignore_redirects: bool,
+    /// Where relative file paths in request bodies start [default: current directory]
+    #[arg(long, value_name = "DIR")]
+    pub(crate) working_dir: Option<PathBuf>,
+    /// Also print response bodies
+    #[arg(long)]
+    pub(crate) verbose: bool,
+}
 
-Options:
-  -h, --help       Show this help and exit
-  -V, --version    Show the version and exit
-  --               Treat what follows as a path";
-
-pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Invocation {
-    let mut path = None;
-    let mut options_done = false;
-    for argument in args {
-        if !options_done && let Some(text) = argument.to_str() {
-            match text {
-                "--" => {
-                    options_done = true;
-                    continue;
-                }
-                "-h" | "--help" => return Invocation::Help,
-                "-V" | "--version" => return Invocation::Version,
-                // Reserved now so they never come to mean a file name.
-                "run" | "mcp" if path.is_none() => {
-                    return Invocation::Invalid(format!("`{text}` is not available yet"));
-                }
-                _ if text.starts_with('-') => {
-                    return Invocation::Invalid(format!("unknown option `{text}`"));
-                }
-                _ => {}
-            }
-        }
-        if path.replace(PathBuf::from(argument)).is_some() {
-            return Invocation::Invalid("only one collection can be opened".into());
-        }
+fn key_value(text: &str) -> Result<(String, String), String> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.into(), value.into())),
+        _ => Err("expected KEY=VALUE".into()),
     }
-    Invocation::Open(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
-    fn parsed(args: &[&str]) -> Invocation {
-        parse(args.iter().map(OsString::from))
+    #[test]
+    fn the_definition_is_consistent() {
+        Cli::command().debug_assert();
     }
 
     #[test]
-    fn opens_at_most_one_path() {
-        assert_eq!(parsed(&[]), Invocation::Open(None));
-        assert_eq!(parsed(&["a.json"]), Invocation::Open(Some("a.json".into())));
-        assert_eq!(parsed(&["--", "run"]), Invocation::Open(Some("run".into())));
-        assert!(matches!(parsed(&["a", "b"]), Invocation::Invalid(_)));
-    }
-
-    #[test]
-    fn recognizes_options_and_rejects_the_rest() {
-        assert_eq!(parsed(&["--help"]), Invocation::Help);
-        assert_eq!(parsed(&["-V"]), Invocation::Version);
-        assert!(matches!(parsed(&["--nope"]), Invocation::Invalid(_)));
-        assert!(matches!(parsed(&["run", "a.json"]), Invocation::Invalid(_)));
+    fn a_path_opens_the_app_and_commands_are_not_paths() {
+        let cli = Cli::parse_from(["restman", "a.json"]);
+        assert!(cli.command.is_none() && cli.collection == Some("a.json".into()));
+        assert!(Cli::parse_from(["restman"]).collection.is_none());
+        let cli = Cli::parse_from(["restman", "run", "a.json", "--env-var", "a=b=c", "-n", "2"]);
+        let Some(Command::Run(args)) = cli.command else {
+            panic!("expected the run command");
+        };
+        assert_eq!(args.env_var, [("a".to_owned(), "b=c".to_owned())]);
+        assert_eq!(args.iteration_count, 2);
+        for bad in [
+            &["run"][..],
+            &["run", "a", "--env-var", "x"],
+            &["run", "a", "-n", "0"],
+        ] {
+            let args = ["restman"].iter().chain(bad);
+            assert!(Cli::try_parse_from(args).is_err(), "{bad:?}");
+        }
     }
 }

@@ -1,27 +1,9 @@
-use crate::{
-    app::RestmanApp,
-    cli::{Invocation, USAGE, parse},
-    platform,
-    ui::theme::configure_ui,
-};
+use crate::{app::RestmanApp, platform, ui::theme::configure_ui};
 use eframe::egui;
+use std::path::PathBuf;
 
-pub(crate) fn run() -> eframe::Result<()> {
-    let path = match parse(std::env::args_os().skip(1)) {
-        Invocation::Help => {
-            println!("Restman {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Invocation::Version => {
-            println!("Restman {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Invocation::Invalid(message) => {
-            eprintln!("restman: {message}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-        Invocation::Open(path) => path,
-    };
+/// Start the desktop app, optionally with a collection.
+pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     platform::release_own_console();
     let options = eframe::NativeOptions {
