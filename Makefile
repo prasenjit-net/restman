@@ -1,0 +1,39 @@
+.DEFAULT_GOAL := help
+.PHONY: help build release run test lint fmt check bundle icon bump clean
+
+help: ## Show this help
+	@awk -F ':.*## ' '/^[a-z]+:.*## / {printf "  %-9s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+build: ## Debug build
+	cargo build
+
+release: ## Optimized build
+	cargo build --release
+
+run: ## Run the app; pass arguments with ARGS="file.json"
+	cargo run -- $(ARGS)
+
+test: ## Run all tests
+	cargo test --workspace
+
+lint: ## Clippy with warnings as errors
+	cargo clippy --workspace --all-targets -- -D warnings
+
+fmt: ## Format the code
+	cargo fmt --all
+
+check: ## Everything CI checks
+	cargo fmt --all --check
+	$(MAKE) lint test
+
+bundle: ## Build target/Restman.app (macOS)
+	cargo xtask bundle --release
+
+icon: ## Regenerate the application icon
+	python3 tools/gen_app_icon.py
+
+bump: ## Bump the version; LEVEL=patch|minor|major
+	cargo xtask bump-version $(or $(LEVEL),patch)
+
+clean: ## Remove build output
+	cargo clean

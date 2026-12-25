@@ -1,0 +1,42 @@
+[package]
+name = "restman"
+version = "0.1.0"
+edition = "2024"
+description = "A native API client for Postman collections"
+
+[package.metadata.deb]
+maintainer = "Restman contributors"
+section = "devel"
+priority = "optional"
+assets = [
+    ["target/release/restman", "usr/bin/restman", "755"],
+    ["assets/icons/restman.png", "usr/share/icons/hicolor/1024x1024/apps/restman.png", "644"],
+    ["packaging/linux/restman.desktop", "usr/share/applications/restman.desktop", "644"],
+]
+
+[package.metadata.generate-rpm]
+summary = "A native API client for Postman collections"
+license = "Proprietary"
+assets = [
+    { source = "target/release/restman", dest = "/usr/bin/restman", mode = "755" },
+    { source = "assets/icons/restman.png", dest = "/usr/share/icons/hicolor/1024x1024/apps/restman.png", mode = "644" },
+    { source = "packaging/linux/restman.desktop", dest = "/usr/share/applications/restman.desktop", mode = "644" },
+]
+
+[workspace]
+members = ["xtask", "crates/collection", "crates/store"]
+default-members = ["."]
+resolver = "3"
+
+[dependencies]
+eframe = "0.38"
+rfd = "0.15"
+restman-collection = { path = "crates/collection" }
+restman-store = { path = "crates/store" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+serde_json = "1"
+egui_kittest = { version = "0.38", features = ["wgpu"] }

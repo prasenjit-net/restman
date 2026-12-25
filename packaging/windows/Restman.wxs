@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="Restman"
+      Language="1033"
+      Version="$(var.Version)"
+      Manufacturer="Restman contributors"
+      UpgradeCode="F8A0DDE7-2719-406E-934A-538E98B92D4A">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Restman is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLFOLDER" Name="Restman">
+          <Component Id="RestmanExecutable" Guid="*">
+            <File Id="restmanExe" Source="$(var.SourceDir)\restman.exe" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Restman" Title="Restman" Level="1">
+      <ComponentRef Id="RestmanExecutable" />
+    </Feature>
+  </Product>
+</Wix>

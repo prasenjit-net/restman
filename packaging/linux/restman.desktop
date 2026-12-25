@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Restman
+Comment=A native API client for Postman collections
+Exec=restman %f
+Icon=restman
+Terminal=false
+Categories=Development;
+MimeType=application/json;

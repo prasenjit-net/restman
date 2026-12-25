@@ -1,0 +1,186 @@
+{
+	"info": {
+		"_postman_id": "5f0c2a52-0000-4000-8000-000000000001",
+		"name": "Shop API",
+		"description": {
+			"content": "Orders and *products*",
+			"type": "text/markdown"
+		},
+		"schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+		"_exporter_id": "123456"
+	},
+	"item": [
+		{
+			"name": "Orders",
+			"item": [
+				{
+					"name": "Create order",
+					"event": [
+						{
+							"listen": "test",
+							"script": {
+								"exec": [
+									"pm.test('created', () => {",
+									"  pm.response.to.have.status(201);",
+									"});"
+								],
+								"type": "text/javascript",
+								"packages": {}
+							}
+						}
+					],
+					"protocolProfileBehavior": {
+						"disableBodyPruning": true
+					},
+					"request": {
+						"auth": null,
+						"method": "POST",
+						"header": [
+							{
+								"key": "X-Trace",
+								"value": "{{$guid}}",
+								"type": "text",
+								"disabled": true
+							},
+							{
+								"key": "X-Flag",
+								"value": "1",
+								"disabled": false
+							}
+						],
+						"body": {
+							"mode": "raw",
+							"raw": "{\n  \"sku\": \"{{sku}}\"\n}",
+							"options": {
+								"raw": {
+									"language": "json"
+								}
+							}
+						},
+						"url": {
+							"raw": "{{base}}/orders/:region?dry=1",
+							"host": [
+								"{{base}}"
+							],
+							"path": [
+								"orders",
+								":region"
+							],
+							"query": [
+								{
+									"key": "dry",
+									"value": "1"
+								},
+								{
+									"key": "debug",
+									"value": null,
+									"disabled": true
+								}
+							],
+							"variable": [
+								{
+									"key": "region",
+									"value": "eu"
+								}
+							]
+						}
+					},
+					"response": [
+						{
+							"name": "Created",
+							"originalRequest": {
+								"method": "POST",
+								"header": [],
+								"url": "{{base}}/orders"
+							},
+							"status": "Created",
+							"code": 201,
+							"_postman_previewlanguage": "json",
+							"header": [
+								{
+									"key": "Content-Type",
+									"value": "application/json"
+								}
+							],
+							"cookie": [],
+							"responseTime": null,
+							"body": "{\"id\": 1}"
+						}
+					]
+				},
+				{
+					"name": "Empty folder",
+					"item": []
+				}
+			],
+			"auth": {
+				"type": "bearer",
+				"bearer": [
+					{
+						"key": "token",
+						"value": "{{token}}",
+						"type": "string"
+					}
+				]
+			}
+		},
+		{
+			"name": "Upload",
+			"request": {
+				"method": "PUT",
+				"header": [],
+				"body": {
+					"mode": "formdata",
+					"formdata": [
+						{
+							"key": "photo",
+							"type": "file",
+							"src": [
+								"/tmp/a.png",
+								"/tmp/b.png"
+							]
+						},
+						{
+							"key": "none",
+							"type": "file",
+							"src": []
+						},
+						{
+							"key": "caption",
+							"value": "Größe ✓",
+							"type": "text",
+							"contentType": "text/plain"
+						}
+					]
+				},
+				"url": {
+					"raw": "http://localhost:8080/upload",
+					"protocol": "http",
+					"host": [
+						"localhost"
+					],
+					"port": "8080",
+					"path": [
+						"upload"
+					]
+				}
+			},
+			"response": []
+		},
+		{
+			"name": "Ping",
+			"request": "https://example.com/ping"
+		}
+	],
+	"variable": [
+		{
+			"key": "base",
+			"value": "https://shop.example.com",
+			"type": "string"
+		},
+		{
+			"key": "retries",
+			"value": 3
+		}
+	]
+}
