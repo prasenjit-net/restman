@@ -1,23 +1,26 @@
 //! Workbench layout. Components show the app's state, edit documents in place,
 //! and return commands for the rest; they never touch files themselves.
+mod console;
 mod dialog;
 mod environment;
 mod fields;
 mod request;
 mod response;
+mod runner;
 mod sidebar;
 mod syntax;
 pub(crate) mod theme;
 
 use crate::{
     app::{Command, RestmanApp, Subject, Tab, environment_name},
-    model::item_at,
+    model::{item_at, item_at_mut},
 };
 use eframe::egui::{
     self, Align, Align2, CentralPanel, Color32, FontId, Frame, Label, Layout, Margin, Panel,
     RichText, ScrollArea, Sense, Ui, vec2,
 };
-use restman_collection::Item;
+use restman_collection::{Item, RequestItem};
+use restman_engine::{CookieJar, Variables};
 
 pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Command>) {
     dialog::show(app, &ui.ctx().clone(), commands);
@@ -29,7 +32,7 @@ pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Co
                 .fill(theme::STATUS)
                 .inner_margin(Margin::symmetric(8, 0)),
         )
-        .show(ui, |ui| status_bar(app, ui));
+        .show(ui, |ui| status_bar(app, ui, commands));
     Panel::left("collections")
         .default_size(280.0)
         .size_range(180.0..=520.0)
@@ -45,6 +48,18 @@ pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Co
                 sidebar::show(ui, app, commands);
             });
         });
+    if app.show_console {
+        Panel::bottom("console")
+            .default_size(200.0)
+            .size_range(80.0..=600.0)
+            .resizable(true)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(theme::CANVAS).inner_margin(Margin {
+                top: 3,
+                ..Margin::ZERO
+            }))
+            .show(ui, |ui| pane(ui, |ui| console::show(ui, app, commands)));
+    }
     CentralPanel::default()
         .frame(Frame::new().fill(theme::CANVAS))
         .show(ui, |ui| {
@@ -53,25 +68,33 @@ pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Co
         });
 }
 
-fn status_bar(app: &RestmanApp, ui: &mut Ui) {
+fn status_bar(app: &RestmanApp, ui: &mut Ui, commands: &mut Vec<Command>) {
     let text = |text: String| {
         RichText::new(text)
             .size(theme::META_SIZE)
             .color(Color32::WHITE)
     };
-    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        let Some(open) = &app.collection else {
-            ui.label(text("No collection open".into()));
-            return;
-        };
-        let count = open.content().requests().len();
-        let noun = if count == 1 { "request" } else { "requests" };
-        ui.label(text(format!("{count} {noun}")));
-        let path = match &open.file.path {
-            Some(path) => path.display().to_string(),
-            None => "Not saved yet".into(),
-        };
-        ui.add(Label::new(text(path)).truncate());
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let button = egui::Button::new(text("Console".into())).fill(Color32::TRANSPARENT);
+        let button = ui.add(button).on_hover_text("Everything sent and logged");
+        // Replies have a section called Console as well.
+        if theme::named(button, "Show or hide the console").clicked() {
+            commands.push(Command::ToggleConsole);
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let Some(open) = &app.collection else {
+                ui.label(text("No collection open".into()));
+                return;
+            };
+            let count = open.content().requests().len();
+            let noun = if count == 1 { "request" } else { "requests" };
+            ui.label(text(format!("{count} {noun}")));
+            let path = match &open.file.path {
+                Some(path) => path.display().to_string(),
+                None => "Not saved yet".into(),
+            };
+            ui.add(Label::new(text(path)).truncate());
+        });
     });
 }
 
@@ -171,6 +194,14 @@ fn describe(app: &RestmanApp, subject: &Subject) -> (String, String) {
             let name = app.environment(*id).map(environment_name);
             (String::new(), name.unwrap_or_default())
         }
+        Subject::Draft(_) => {
+            let Some(item) = app.request(subject) else {
+                return Default::default();
+            };
+            let name = item.name.clone().unwrap_or_default();
+            (item.request.method().to_owned(), name)
+        }
+        Subject::Runner => (String::new(), "Runner".into()),
         Subject::Item(path) => {
             let Some(open) = &app.collection else {
                 return Default::default();
@@ -192,13 +223,16 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             .fill(theme::PANEL)
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // As tall as the message, however many lines it takes.
+                ui.horizontal_top(|ui| {
+                    let width = ui.available_width() - 30.0;
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        ui.add(Label::new(RichText::new(error).color(theme::ERROR)).wrap());
+                    });
                     if theme::close_button(ui, "Dismiss").clicked() {
                         commands.push(Command::DismissError);
                     }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(Label::new(RichText::new(error).color(theme::ERROR)).wrap());
-                    });
                 });
             });
     }
@@ -209,6 +243,9 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         tabs,
         active,
         cookies,
+        drafts,
+        runner,
+        runner_view,
         ..
     } = app;
     let Some(tab) = tabs.get_mut(*active) else {
@@ -228,31 +265,32 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
                 open.file.dirty |= changed;
             }
         }
+        (Subject::Draft(id), collection) => {
+            let inherited = match collection {
+                Some(open) => request::inherited_text(open, &[]),
+                None => "There is no collection to inherit from, so nothing is sent.".into(),
+            };
+            if let Some(draft) = drafts.iter_mut().find(|draft| draft.id == id) {
+                changed = request_tab(
+                    ui,
+                    tab,
+                    &mut draft.item,
+                    &inherited,
+                    &variables,
+                    cookies,
+                    commands,
+                );
+                draft.changed |= changed;
+            }
+        }
+        (Subject::Runner, Some(open)) => {
+            runner::show(ui, runner, runner_view, open.content(), cookies, commands);
+        }
         (Subject::Item(path), Some(open)) => {
-            let is_request = matches!(item_at(&open.content().item, &path), Some(Item::Request(_)));
-            if is_request {
-                let height = ui.available_height();
-                Panel::bottom("response")
-                    .default_size(height * 0.45)
-                    .size_range(90.0..=(height - 150.0).max(100.0))
-                    .resizable(true)
-                    .show_separator_line(false)
-                    .frame(Frame::new().inner_margin(Margin {
-                        top: 3,
-                        ..Margin::ZERO
-                    }))
-                    .show(ui, |ui| {
-                        pane(ui, |ui| response::show(ui, tab, cookies, commands));
-                    });
-                pane(ui, |ui| {
-                    let item =
-                        crate::model::item_at_mut(&mut open.file.document.content.item, &path);
-                    if let Some(Item::Request(item)) = item {
-                        changed = request::address(ui, tab, item, &variables, commands);
-                    }
-                    ui.add_space(8.0);
-                    changed |= request::sections(ui, tab, &path, open, &variables, commands);
-                });
+            let inherited = request::inherited_text(open, &path);
+            let item = item_at_mut(&mut open.file.document.content.item, &path);
+            if let Some(Item::Request(item)) = item {
+                changed = request_tab(ui, tab, item, &inherited, &variables, cookies, commands);
             } else {
                 pane(ui, |ui| {
                     changed = request::container(ui, tab, &path, open, &variables)
@@ -260,9 +298,46 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             }
             open.file.dirty |= changed;
         }
-        (Subject::Item(_), None) => {}
+        (Subject::Item(_) | Subject::Runner, None) => {}
     }
     tab.preview &= !changed;
+}
+
+/// A request with its response below.
+fn request_tab(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    item: &mut RequestItem,
+    inherited: &str,
+    variables: &Variables,
+    cookies: &CookieJar,
+    commands: &mut Vec<Command>,
+) -> bool {
+    lower_pane(ui, "response", |ui| {
+        response::show(ui, tab, cookies, commands)
+    });
+    let mut changed = false;
+    pane(ui, |ui| {
+        changed = request::address(ui, tab, item, variables, commands);
+        ui.add_space(8.0);
+        changed |= request::sections(ui, tab, item, inherited, variables, commands);
+    });
+    changed
+}
+
+/// The resizable lower part of a tab.
+fn lower_pane(ui: &mut Ui, id: &str, content: impl FnOnce(&mut Ui)) {
+    let height = ui.available_height();
+    Panel::bottom(id.to_owned())
+        .default_size(height * 0.45)
+        .size_range(90.0..=(height - 150.0).max(100.0))
+        .resizable(true)
+        .show_separator_line(false)
+        .frame(Frame::new().inner_margin(Margin {
+            top: 3,
+            ..Margin::ZERO
+        }))
+        .show(ui, |ui| pane(ui, content));
 }
 
 fn pane(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
@@ -289,6 +364,12 @@ fn welcome(ui: &mut Ui, has_collection: bool, commands: &mut Vec<Command>) {
         }
         if ui.button("New collection").clicked() {
             commands.push(Command::NewCollection);
+        }
+        if ui.button("New request").clicked() {
+            commands.push(Command::Add {
+                parent: Vec::new(),
+                folder: false,
+            });
         }
     });
 }

@@ -51,6 +51,12 @@ pub fn plan<'a>(
     }
 }
 
+/// One request with what it inherits. `item` must be part of `collection`.
+pub fn step_for<'a>(collection: &'a Collection, item: &RequestItem) -> Option<Step<'a>> {
+    let steps = plan(collection, &[]).ok()?;
+    steps.into_iter().find(|step| std::ptr::eq(step.item, item))
+}
+
 fn owned_by<'a>(name: &'a str, events: &'a [Event]) -> impl Iterator<Item = (&'a str, &'a Event)> {
     events.iter().map(move |event| (name, event))
 }

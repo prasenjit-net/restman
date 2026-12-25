@@ -1,9 +1,9 @@
 //! What came back: body, headers, cookies, tests, console and timings.
 use super::{fields, syntax, theme};
 use crate::{
-    app::{Command, ReplySection, Tab},
+    app::{Command, ReplySection, ReplyView, Tab},
     format::Language,
-    sender::Exchange,
+    sender::{Exchange, excerpt},
 };
 use eframe::egui::{self, Label, Layout, RichText, ScrollArea, Spinner, TextWrapMode, Ui, vec2};
 use restman_engine::{CookieJar, Response};
@@ -19,17 +19,29 @@ pub(crate) fn show(ui: &mut Ui, tab: &mut Tab, cookies: &CookieJar, commands: &m
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         return;
     }
-    let Some(reply) = &tab.reply else {
-        let shortcut = if cfg!(target_os = "macos") {
-            "Cmd+Enter"
-        } else {
-            "Ctrl+Enter"
-        };
-        ui.weak(format!(
-            "Send the request to see its response ({shortcut})."
-        ));
+    if let Some(reply) = &tab.reply {
+        exchange(ui, tab.id, &mut tab.reply_view, reply, cookies, commands);
         return;
+    }
+    let shortcut = if cfg!(target_os = "macos") {
+        "Cmd+Enter"
+    } else {
+        "Ctrl+Enter"
     };
+    ui.weak(format!(
+        "Send the request to see its response ({shortcut})."
+    ));
+}
+
+/// One request's outcome. `id` tells several of them apart.
+pub(crate) fn exchange(
+    ui: &mut Ui,
+    id: u64,
+    view: &mut ReplyView,
+    reply: &Exchange,
+    cookies: &CookieJar,
+    commands: &mut Vec<Command>,
+) {
     let passed = reply
         .tests
         .iter()
@@ -60,13 +72,23 @@ pub(crate) fn show(ui: &mut Ui, tab: &mut Tab, cookies: &CookieJar, commands: &m
             .map_or(0, |response| response.headers.len());
         fields::sections(
             ui,
-            &mut tab.reply_section,
+            &mut view.section,
             &[
                 (ReplySection::Body, "Body", String::new()),
                 (ReplySection::Headers, "Headers", some(headers)),
                 (ReplySection::Cookies, "Cookies", some(cookie_list.len())),
                 (ReplySection::Tests, "Tests", tests),
-                (ReplySection::Console, "Console", some(reply.console.len())),
+                (
+                    ReplySection::Console,
+                    "Console",
+                    some(
+                        reply
+                            .console
+                            .iter()
+                            .filter(|line| line.level != "sent")
+                            .count(),
+                    ),
+                ),
                 (ReplySection::Details, "Details", String::new()),
             ],
             if reply.failed_tests() > 0 {
@@ -89,10 +111,10 @@ pub(crate) fn show(ui: &mut Ui, tab: &mut Tab, cookies: &CookieJar, commands: &m
     if reply.skipped {
         ui.weak("A pre-request script skipped this request.");
     }
-    match tab.reply_section {
+    match view.section {
         ReplySection::Body => {
             if let Some(response) = &reply.response {
-                body(ui, tab.id, &mut tab.raw_reply, reply, response, commands);
+                body(ui, id, &mut view.raw, reply, response, commands);
             }
         }
         ReplySection::Headers => {
@@ -158,6 +180,10 @@ fn body(
     response: &Response,
     commands: &mut Vec<Command>,
 ) {
+    if reply.body_dropped {
+        ui.weak("The body was not kept, to save memory in a long run.");
+        return;
+    }
     if response.body.is_empty() {
         ui.weak("The response has no body.");
         return;
@@ -232,7 +258,7 @@ fn list(ui: &mut Ui, rows: &[(String, String)], empty: &str) {
         .show(ui, |ui| table(ui, rows));
 }
 
-fn table(ui: &mut Ui, rows: &[(String, String)]) {
+pub(crate) fn table(ui: &mut Ui, rows: &[(String, String)]) {
     for (name, value) in rows {
         ui.horizontal_top(|ui| {
             ui.allocate_ui(vec2(200.0, 18.0), |ui| {
@@ -286,19 +312,20 @@ fn result(ui: &mut Ui, mark: &str, color: egui::Color32, text: &str, detail: Opt
 }
 
 fn console(ui: &mut Ui, reply: &Exchange) {
-    if reply.console.is_empty() {
+    // The request itself is what the other sections are about.
+    let mut lines = reply
+        .console
+        .iter()
+        .filter(|line| line.level != "sent")
+        .peekable();
+    if lines.peek().is_none() {
         ui.weak("Scripts wrote nothing to the console.");
         return;
     }
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        for line in &reply.console {
-            let color = match line.level.as_str() {
-                "error" => theme::ERROR,
-                "warn" => theme::REFERENCE,
-                "request" => theme::MUTED,
-                _ => theme::TEXT,
-            };
-            ui.add(Label::new(RichText::new(&line.text).monospace().color(color)).wrap());
+        for line in lines {
+            let text = RichText::new(&line.text).monospace();
+            ui.add(Label::new(text.color(theme::level_color(&line.level))).wrap());
             ui.add_space(3.0);
         }
     });
@@ -352,7 +379,7 @@ fn details(ui: &mut Ui, reply: &Exchange) {
         }
         table(ui, &request.headers);
         if let Some(body) = &request.body {
-            let shown = String::from_utf8_lossy(&body[..body.len().min(4000)]).into_owned();
+            let shown = excerpt(body);
             let name = format!("Body, {}", size(body.len()));
             table(ui, &[(name, shown)]);
         }

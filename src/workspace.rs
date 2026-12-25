@@ -1,0 +1,80 @@
+//! What the app remembers between sessions, in the user's data folder.
+use crate::history::History;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
+
+/// The files that were open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Workspace {
+    pub(crate) collection: Option<PathBuf>,
+    pub(crate) environments: Vec<PathBuf>,
+    /// The environment in use.
+    pub(crate) environment: Option<PathBuf>,
+    pub(crate) globals: Option<PathBuf>,
+}
+
+pub(crate) struct Storage {
+    directory: PathBuf,
+}
+
+impl Storage {
+    pub(crate) fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    /// The place for this platform; None without a home directory.
+    pub(crate) fn for_user() -> Option<Self> {
+        let from = |name: &str| {
+            env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let directory = if cfg!(target_os = "macos") {
+            from("HOME")?.join("Library/Application Support/Restman")
+        } else if cfg!(target_os = "windows") {
+            from("APPDATA")?.join("Restman")
+        } else {
+            from("XDG_DATA_HOME")
+                .or_else(|| Some(from("HOME")?.join(".local/share")))?
+                .join("restman")
+        };
+        Some(Self::new(directory))
+    }
+
+    pub(crate) fn workspace(&self) -> Workspace {
+        self.load("workspace.json").unwrap_or_default()
+    }
+
+    pub(crate) fn history(&self) -> History {
+        self.load("history.json").unwrap_or_default()
+    }
+
+    /// None if there is nothing usable, such as on the first start.
+    fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        let text = fs::read_to_string(self.directory.join(name)).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub(crate) fn save_workspace(&self, workspace: &Workspace) -> Result<(), String> {
+        self.save("workspace.json", workspace)
+    }
+
+    pub(crate) fn save_history(&self, history: &History) -> Result<(), String> {
+        self.save("history.json", history)
+    }
+
+    fn save(&self, name: &str, value: &impl Serialize) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+        restman_store::save_private(&self.directory.join(name), &bytes)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Stays valid when the app is next started from another folder.
+pub(crate) fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}

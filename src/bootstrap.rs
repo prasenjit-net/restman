@@ -1,4 +1,4 @@
-use crate::{app::RestmanApp, platform, ui::theme::configure_ui};
+use crate::{app::RestmanApp, platform, ui::theme::configure_ui, workspace::Storage};
 use eframe::egui;
 use std::path::PathBuf;
 
@@ -32,10 +32,16 @@ pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
         Box::new(|cc| {
             platform::configure_fonts(&cc.egui_ctx);
             configure_ui(&cc.egui_ctx);
-            let mut app = RestmanApp::default();
-            if let Some(path) = path {
-                app.open(path);
-            }
+            let app = match Storage::for_user() {
+                Some(storage) => RestmanApp::restored(storage, path),
+                None => {
+                    let mut app = RestmanApp::default();
+                    if let Some(path) = path {
+                        app.open(path);
+                    }
+                    app
+                }
+            };
             Ok(Box::new(app))
         }),
     )

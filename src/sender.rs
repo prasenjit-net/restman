@@ -4,9 +4,9 @@ use crate::{
     format::BodyText,
     model::{ItemPath, item_at},
 };
-use restman_collection::{Collection, Item};
+use restman_collection::{Collection, Item, RequestItem};
 use restman_engine::{
-    Assertion, CookieJar, Event, PreparedRequest, Response, RunOptions, Scope, Variables, send,
+    Assertion, Event, PreparedRequest, Response, RunOptions, Scope, Variables, send, step_for,
 };
 use serde_json::Value;
 use std::{sync::mpsc, thread, time::Instant};
@@ -17,21 +17,90 @@ pub(crate) struct Job {
     pub(crate) path: ItemPath,
     pub(crate) variables: Variables,
     pub(crate) options: RunOptions,
-    pub(crate) cookies: CookieJar,
 }
 
-/// A request under way. Dropping it cancels the request.
+/// Work under way on a thread of its own. Dropping it cancels the work.
+pub(crate) struct Background<T> {
+    receiver: mpsc::Receiver<T>,
+    _cancel: oneshot::Sender<()>,
+}
+
+pub(crate) enum Poll<T> {
+    Ready(T),
+    Nothing,
+    /// The work has ended, and everything it reported was picked up.
+    Ended,
+}
+
+impl<T: Send + 'static> Background<T> {
+    /// `work` reports through the sender it is given. `wake` is called when
+    /// there is something to pick up.
+    pub(crate) fn start<Work>(
+        wake: impl Fn() + Clone + Send + 'static,
+        work: impl FnOnce(Reporter<T>) -> Work + Send + 'static,
+    ) -> Self
+    where
+        Work: Future<Output = ()>,
+    {
+        let (sender, receiver) = mpsc::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let report = {
+            let wake = wake.clone();
+            move |message| {
+                // Nobody listens any more if the tab was closed.
+                let _ = sender.send(message);
+                wake();
+            }
+        };
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(async {
+                    tokio::select! {
+                        () = work(Box::new(report)) => {}
+                        _ = cancelled => {}
+                    }
+                });
+            }
+            wake();
+        });
+        Self {
+            receiver,
+            _cancel: cancel,
+        }
+    }
+
+    pub(crate) fn poll(&self) -> Poll<T> {
+        match self.receiver.try_recv() {
+            Ok(message) => Poll::Ready(message),
+            Err(mpsc::TryRecvError::Empty) => Poll::Nothing,
+            Err(mpsc::TryRecvError::Disconnected) => Poll::Ended,
+        }
+    }
+}
+
+pub(crate) type Reporter<T> = Box<dyn Fn(T)>;
+
+/// A request under way.
 pub(crate) struct Pending {
     pub(crate) started: Instant,
     /// The environment whose variables were used.
     pub(crate) environment: Option<u64>,
-    receiver: mpsc::Receiver<Exchange>,
-    _cancel: oneshot::Sender<()>,
+    /// The request as it was, with inherited auth written out.
+    pub(crate) item: RequestItem,
+    work: Background<Exchange>,
 }
 
+#[derive(Clone)]
 pub(crate) struct ConsoleLine {
+    /// `sent` for the request itself, `request` for those sent by scripts,
+    /// otherwise the console method used.
     pub(crate) level: String,
     pub(crate) text: String,
+    /// Names and values, such as headers, to show on demand.
+    pub(crate) details: Vec<(String, String)>,
 }
 
 /// Everything that came of sending a request.
@@ -40,6 +109,7 @@ pub(crate) struct Exchange {
     pub(crate) request: Option<PreparedRequest>,
     pub(crate) response: Option<Response>,
     pub(crate) body: BodyText,
+    pub(crate) body_dropped: bool,
     /// Why there is no response.
     pub(crate) error: Option<String>,
     pub(crate) skipped: bool,
@@ -70,44 +140,37 @@ pub(crate) fn changes(before: &Scope, after: &Scope) -> Changes {
 pub(crate) fn start(
     job: Job,
     environment: Option<u64>,
-    wake: impl FnOnce() + Send + 'static,
+    wake: impl Fn() + Clone + Send + 'static,
 ) -> Pending {
-    let (done, receiver) = mpsc::channel();
-    let (cancel, cancelled) = oneshot::channel();
-    thread::spawn(move || {
-        let exchange = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map(|runtime| {
-                runtime.block_on(async {
-                    tokio::select! {
-                        exchange = perform(job) => Some(exchange),
-                        _ = cancelled => None,
-                    }
-                })
-            })
-            .unwrap_or_else(|error| Some(Exchange::failed(format!("cannot start: {error}"))));
-        if let Some(exchange) = exchange {
-            // Nobody listens any more if the tab was closed.
-            let _ = done.send(exchange);
+    let mut item = match item_at(&job.collection.item, &job.path) {
+        Some(Item::Request(item)) => (**item).clone(),
+        _ => RequestItem::default(),
+    };
+    item.response.clear();
+    let auth = match item_at(&job.collection.item, &job.path) {
+        Some(Item::Request(item)) => {
+            step_for(&job.collection, item).and_then(|step| step.auth.cloned())
         }
-        wake();
-    });
+        _ => None,
+    };
+    if auth.is_some() {
+        item.request.full_mut().auth = auth;
+    }
     Pending {
         started: Instant::now(),
         environment,
-        receiver,
-        _cancel: cancel,
+        item,
+        work: Background::start(wake, async move |report| report(perform(job).await)),
     }
 }
 
 impl Pending {
     /// The outcome, once there is one.
     pub(crate) fn poll(&self) -> Option<Exchange> {
-        match self.receiver.try_recv() {
-            Ok(exchange) => Some(exchange),
-            Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Exchange::failed(
+        match self.work.poll() {
+            Poll::Ready(exchange) => Some(exchange),
+            Poll::Nothing => None,
+            Poll::Ended => Some(Exchange::failed(
                 "the request ended unexpectedly; this is a bug in Restman".into(),
             )),
         }
@@ -122,6 +185,15 @@ impl Exchange {
         }
     }
 
+    /// Forget the response's body, which `body_dropped` then tells.
+    pub(crate) fn drop_body(&mut self) {
+        if let Some(response) = &mut self.response {
+            self.body_dropped = !response.body.is_empty();
+            response.body = Vec::new();
+            self.body = BodyText::default();
+        }
+    }
+
     pub(crate) fn failed_tests(&self) -> usize {
         self.tests
             .iter()
@@ -130,14 +202,22 @@ impl Exchange {
             + self.script_errors.len()
     }
 
-    fn event(&mut self, event: &Event) {
+    pub(crate) fn event(&mut self, event: &Event) {
         match event {
             Event::Sending { request } => self.request = Some((*request).clone()),
             Event::Received { response } => {
                 self.body = BodyText::new(response.header("content-type"), &response.body);
                 self.response = Some((*response).clone());
+                let time = response.timings.total.as_millis();
+                self.sent(format!(
+                    "{} {} · {time} ms",
+                    response.status, response.reason
+                ));
             }
-            Event::Failed { failure } => self.error = Some(failure.to_string()),
+            Event::Failed { failure } => {
+                self.error = Some(failure.to_string());
+                self.sent(failure.to_string());
+            }
             Event::Skipped => self.skipped = true,
             Event::Console { level, text } => self.log(level, (*text).to_owned()),
             Event::ScriptRequest { request, outcome } => {
@@ -158,12 +238,55 @@ impl Exchange {
         }
     }
 
+    /// Log the request itself with how it went.
+    fn sent(&mut self, outcome: String) {
+        let mut details = Vec::new();
+        let mut text = outcome;
+        if let Some(request) = &self.request {
+            text = format!("{} {} → {text}", request.method, request.url);
+            details.extend(prefixed("> ", &request.headers));
+            if let Some(body) = &request.body {
+                details.push(("> body".into(), excerpt(body)));
+            }
+        }
+        if let Some(response) = &self.response {
+            details.extend(prefixed("< ", &response.headers));
+            if !self.body.binary && !response.body.is_empty() {
+                details.push(("< body".into(), excerpt(&response.body)));
+            }
+        }
+        self.console.push(ConsoleLine {
+            level: "sent".into(),
+            text,
+            details,
+        });
+    }
+
     fn log(&mut self, level: &str, text: String) {
         self.console.push(ConsoleLine {
             level: level.into(),
             text,
+            details: Vec::new(),
         });
     }
+}
+
+fn prefixed<'a>(
+    prefix: &'a str,
+    headers: &'a [(String, String)],
+) -> impl Iterator<Item = (String, String)> + 'a {
+    headers
+        .iter()
+        .map(move |(name, value)| (format!("{prefix}{name}"), value.clone()))
+}
+
+/// The start of a body, enough to recognize it.
+pub(crate) fn excerpt(body: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(&body[..body.len().min(4000)]).into_owned();
+    if body.len() > 4000 {
+        text.push('…');
+    }
+    text
 }
 
 async fn perform(job: Job) -> Exchange {
@@ -177,7 +300,6 @@ async fn perform(job: Job) -> Exchange {
         item,
         &mut variables,
         &job.options,
-        job.cookies,
         |event| exchange.event(&event),
     )
     .await;

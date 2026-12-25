@@ -64,6 +64,7 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
             .working_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".")),
+        ..RunOptions::default()
     };
 
     let mut printer = args

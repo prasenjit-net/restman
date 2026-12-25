@@ -31,6 +31,7 @@ in Rust that behaves like Postman's.
 | `crates/store` | Loading and atomic saving |
 | `crates/engine` | Variables, auth, bodies, HTTP, run loop |
 | `crates/sandbox` | JavaScript runtime and the `pm.*` API |
+| `crates/convert` | cURL import and code generation |
 | `crates/test-server` | Recording HTTP server used by tests |
 | `src` | Desktop app and command line |
 | `xtask`, `packaging` | Bundling, version bumps, installers |
@@ -63,9 +64,13 @@ cookies, compression, timeouts, TLS, and `restman run`.
 - Environments, and saving changes back to the collection file.
 - *Done when* a collection can be created, edited, sent and saved in the app.
 
-### 5. App: extras
+### 5. App: extras — done
 
-Collection runner view, history, console, cURL import, code generation.
+- Runner view: a collection or folder, chosen requests, iterations, data files,
+  results per request, JSON and JUnit export.
+- History, a console across tabs and runs, and requests outside a collection.
+- cURL import; code for cURL, JavaScript and Python.
+- The files that were open are reopened at the next start.
 
 ### 6. More auth, networking and release
 

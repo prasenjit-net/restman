@@ -8,6 +8,13 @@ use time::format_description::well_known::Rfc3339;
 #[derive(Clone, Default)]
 pub struct CookieJar(Arc<Mutex<CookieStore>>);
 
+impl std::fmt::Debug for CookieJar {
+    // Cookies are credentials; keep them out of logs.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("CookieJar")
+    }
+}
+
 /// A cookie for display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCookie {

@@ -1,18 +1,22 @@
 use crate::{
     files::{OpenFile, Stored},
+    history::History,
     model::{
         ItemPath, insert_item, item_at, item_at_mut, move_item, path_after_insert, path_after_move,
         path_after_remove, remove_item,
     },
-    sender::{self, Changes, Exchange, Job, Pending},
+    run::{News, Runner, State, working_dir},
+    sender::{self, Changes, ConsoleLine, Exchange, Job, Pending},
     ui,
+    workspace::{Storage, Workspace, absolute},
 };
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 use restman_collection::{
     Body, Collection, Environment, EnvironmentValue, FileBody, FileSource, Folder, Item, Request,
     RequestItem, RequestSpec, Variable,
 };
-use restman_engine::{CookieJar, RunOptions, Scope, Variables};
+use restman_convert::{Target, import_curl, snippet};
+use restman_engine::{CookieJar, Outline, RunOptions, Scope, Variables, outline, step_for};
 use std::{
     collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
@@ -43,7 +47,34 @@ pub(crate) enum Subject {
     /// A request, a folder, or (as the empty path) the collection.
     Item(ItemPath),
     Environment(u64),
+    /// A request that is in no collection.
+    Draft(u64),
+    Runner,
 }
+
+pub(crate) struct Draft {
+    pub(crate) id: u64,
+    pub(crate) item: RequestItem,
+    /// Whether closing it would lose something.
+    pub(crate) changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SidebarView {
+    #[default]
+    Collection,
+    History,
+}
+
+pub(crate) struct ConsoleEntry {
+    pub(crate) time: String,
+    /// The request it belongs to.
+    pub(crate) source: String,
+    pub(crate) line: ConsoleLine,
+}
+
+/// Older entries are dropped.
+const CONSOLE_LIMIT: usize = 2000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Section {
@@ -68,14 +99,20 @@ pub(crate) enum ReplySection {
     Details,
 }
 
+/// How a reply is shown.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReplyView {
+    pub(crate) section: ReplySection,
+    pub(crate) raw: bool,
+}
+
 pub(crate) struct Tab {
     pub(crate) id: u64,
     pub(crate) subject: Subject,
     /// Replaced by the next request opened, unless used first.
     pub(crate) preview: bool,
     pub(crate) section: Section,
-    pub(crate) reply_section: ReplySection,
-    pub(crate) raw_reply: bool,
+    pub(crate) reply_view: ReplyView,
     pub(crate) reply: Option<Exchange>,
     pub(crate) pending: Option<Pending>,
 }
@@ -84,6 +121,7 @@ pub(crate) struct Tab {
 pub(crate) enum FileId {
     Collection,
     Environment(u64),
+    Draft(u64),
 }
 
 /// What to go on with once unsaved changes are dealt with.
@@ -92,10 +130,21 @@ pub(crate) enum Next {
     Quit,
     Open(PathBuf),
     NewCollection,
+    /// The tab with this id.
+    CloseTab(u64),
 }
 
 pub(crate) enum Dialog {
-    Rename { path: ItemPath, name: String },
+    Import(String),
+    Code {
+        request: Outline,
+        target: Target,
+        text: String,
+    },
+    Rename {
+        path: ItemPath,
+        name: String,
+    },
     Delete(ItemPath),
     Unsaved(Next),
     ChangedOnDisk(FileId),
@@ -111,6 +160,16 @@ pub(crate) struct RestmanApp {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) error: Option<String>,
     pub(crate) cookies: CookieJar,
+    pub(crate) drafts: Vec<Draft>,
+    pub(crate) sidebar: SidebarView,
+    pub(crate) history: History,
+    pub(crate) console: Vec<ConsoleEntry>,
+    pub(crate) show_console: bool,
+    pub(crate) runner: Runner,
+    pub(crate) runner_view: ReplyView,
+    /// None keeps nothing between sessions.
+    storage: Option<Storage>,
+    remembered: Workspace,
     next_id: u64,
     quitting: bool,
 }
@@ -156,10 +215,30 @@ pub(crate) enum Command {
     DismissError,
     /// Pick a file to send: the body, or the form field with this index.
     ChooseBodyFile {
-        path: ItemPath,
+        subject: Subject,
         field: Option<usize>,
     },
     SaveReply,
+    ShowSidebar(SidebarView),
+    /// Open a copy of the history entry with this index.
+    OpenHistory {
+        index: usize,
+        preview: bool,
+    },
+    ClearHistory,
+    ToggleConsole,
+    ClearConsole,
+    AskImport,
+    Import(String),
+    ShowCode,
+    /// Set up a run of a folder, or of everything for the empty path.
+    SetUpRun(ItemPath),
+    StartRun,
+    StopRun,
+    ChooseRunData,
+    ExportRun {
+        junit: bool,
+    },
     Quit,
 }
 
@@ -185,6 +264,15 @@ impl Default for RestmanApp {
             dialog: None,
             error: None,
             cookies: CookieJar::default(),
+            drafts: Vec::new(),
+            sidebar: SidebarView::default(),
+            history: History::default(),
+            console: Vec::new(),
+            show_console: false,
+            runner: Runner::default(),
+            runner_view: ReplyView::default(),
+            storage: None,
+            remembered: Workspace::default(),
             next_id: GLOBALS + 1,
             quitting: false,
         }
@@ -219,6 +307,64 @@ impl RestmanApp {
         self.next_id
     }
 
+    /// An app that picks up where the last session ended.
+    pub(crate) fn restored(storage: Storage, collection: Option<PathBuf>) -> Self {
+        let workspace = storage.workspace();
+        let mut app = Self {
+            history: storage.history(),
+            ..Self::default()
+        };
+        let mut errors = Vec::new();
+        for path in workspace.environments.iter().chain(&workspace.globals) {
+            app.open_environment(path.clone());
+            errors.extend(app.error.take());
+        }
+        app.environment = workspace.environment.as_ref().and_then(|path| {
+            let mut open = app.environments.iter();
+            let known = open.find(|open| open.file.path.as_ref() == Some(path));
+            known.map(|open| open.id)
+        });
+        if let Some(path) = collection.or(workspace.collection) {
+            app.open(path);
+            errors.extend(app.error.take());
+        }
+        if !errors.is_empty() {
+            app.error = Some(errors.join("\n"));
+        }
+        app.storage = Some(storage);
+        app.remember_workspace();
+        app
+    }
+
+    fn remember_workspace(&mut self) {
+        let Some(storage) = &self.storage else { return };
+        let path = |open: &OpenEnvironment| open.file.path.as_deref().map(absolute);
+        let environments = self.environments.iter().filter(|open| open.id != GLOBALS);
+        let workspace = Workspace {
+            collection: self
+                .collection
+                .as_ref()
+                .and_then(|open| open.file.path.as_deref().map(absolute)),
+            environments: environments.filter_map(path).collect(),
+            environment: self.environment.and_then(|id| path(self.environment(id)?)),
+            globals: path(&self.environments[0]),
+        };
+        if workspace != self.remembered {
+            if let Err(error) = storage.save_workspace(&workspace) {
+                self.error = Some(error);
+            }
+            self.remembered = workspace;
+        }
+    }
+
+    fn remember_history(&mut self) {
+        if let Some(storage) = &self.storage
+            && let Err(error) = storage.save_history(&self.history)
+        {
+            self.error = Some(error);
+        }
+    }
+
     /// A file that cannot be opened leaves the current collection in place.
     pub(crate) fn open(&mut self, path: PathBuf) {
         match OpenFile::open(path) {
@@ -233,7 +379,8 @@ impl RestmanApp {
             session: SessionValues::new(),
             open_folders: HashSet::new(),
         });
-        self.keep_tabs(|subject| matches!(subject, Subject::Environment(_)));
+        self.keep_tabs(|subject| !matches!(subject, Subject::Item(_) | Subject::Runner));
+        self.runner = Runner::default();
         self.error = None;
     }
 
@@ -304,14 +451,75 @@ impl RestmanApp {
         self.tabs.get(self.active)
     }
 
-    /// Path of the request in the active tab.
-    fn active_request(&self) -> Option<&ItemPath> {
-        match &self.tab()?.subject {
+    /// The request a tab shows, if it shows one.
+    pub(crate) fn request(&self, subject: &Subject) -> Option<&RequestItem> {
+        match subject {
             Subject::Item(path) => {
-                let item = item_at(&self.collection.as_ref()?.content().item, path)?;
-                matches!(item, Item::Request(_)).then_some(path)
+                match item_at(&self.collection.as_ref()?.content().item, path)? {
+                    Item::Request(item) => Some(item),
+                    Item::Folder(_) => None,
+                }
             }
-            Subject::Environment(_) => None,
+            Subject::Draft(id) => {
+                let draft = self.drafts.iter().find(|draft| draft.id == *id)?;
+                Some(&draft.item)
+            }
+            Subject::Environment(_) | Subject::Runner => None,
+        }
+    }
+
+    /// The collection with the active request in it, and where. A draft is put
+    /// at the end, so that it inherits the collection's settings.
+    fn in_context(&self) -> Option<(Collection, ItemPath)> {
+        let subject = &self.tab()?.subject;
+        let item = self.request(subject)?;
+        let open = self.collection.as_ref();
+        let mut collection =
+            open.map_or_else(|| Collection::new("Drafts"), |open| open.content().clone());
+        let path = match subject {
+            Subject::Item(path) => path.clone(),
+            _ => {
+                let item = Item::Request(Box::new(item.clone()));
+                collection.item.push(item);
+                vec![collection.item.len() - 1]
+            }
+        };
+        Some((collection, path))
+    }
+
+    fn working_dir(&self) -> PathBuf {
+        working_dir(
+            self.collection
+                .as_ref()
+                .and_then(|open| open.file.path.as_deref()),
+        )
+    }
+
+    fn open_draft(&mut self, item: RequestItem, changed: bool, preview: bool) {
+        let id = self.new_id();
+        self.drafts.push(Draft { id, item, changed });
+        self.show_subject(Subject::Draft(id), preview);
+    }
+
+    /// Move a draft into the collection, starting one if none is open.
+    fn adopt(&mut self, id: u64) {
+        let Some(index) = self.drafts.iter().position(|draft| draft.id == id) else {
+            return;
+        };
+        let item = self.drafts.remove(index).item;
+        let open = self.collection.get_or_insert_with(|| OpenCollection {
+            file: OpenFile::new(Collection::new("New collection")),
+            session: SessionValues::new(),
+            open_folders: HashSet::new(),
+        });
+        let items = &mut open.content_mut().item;
+        items.push(Item::Request(Box::new(item)));
+        let path = vec![items.len() - 1];
+        for tab in &mut self.tabs {
+            if tab.subject == Subject::Draft(id) {
+                tab.subject = Subject::Item(path.clone());
+                tab.preview = false;
+            }
         }
     }
 
@@ -328,6 +536,7 @@ impl RestmanApp {
                     _ => Section::Params,
                 }
             }
+            (Subject::Draft(_), _) => Section::Params,
             _ => Section::Variables,
         };
         let tab = Tab {
@@ -335,8 +544,7 @@ impl RestmanApp {
             subject,
             preview,
             section,
-            reply_section: ReplySection::default(),
-            raw_reply: false,
+            reply_view: ReplyView::default(),
             reply: None,
             pending: None,
         };
@@ -385,6 +593,11 @@ impl RestmanApp {
             }
         }
         if let Some(open) = &mut self.collection {
+            if !self.runner.scope.is_empty() {
+                self.runner.scope = new_path(&self.runner.scope).unwrap_or_default();
+            }
+            let skipped = std::mem::take(&mut self.runner.skipped);
+            self.runner.skipped = skipped.iter().filter_map(|path| new_path(path)).collect();
             open.open_folders = open
                 .open_folders
                 .iter()
@@ -409,29 +622,47 @@ impl RestmanApp {
     }
 
     pub(crate) fn dirty_files(&self) -> Vec<(FileId, String)> {
-        let collection = self.collection.as_ref().filter(|open| open.file.dirty);
-        let mut files: Vec<_> = collection
-            .map(|open| (FileId::Collection, open.content().name().to_owned()))
-            .into_iter()
-            .collect();
+        let mut files = Vec::new();
+        for draft in self.drafts.iter().filter(|draft| draft.changed) {
+            let name = draft.item.name.as_deref().unwrap_or("Untitled request");
+            let name = format!("{name} (not in a collection yet)");
+            files.push((FileId::Draft(draft.id), name));
+        }
+        if let Some(open) = self.collection.as_ref().filter(|open| open.file.dirty) {
+            files.push((FileId::Collection, open.content().name().to_owned()));
+        }
         for open in self.environments.iter().filter(|open| open.file.dirty) {
             files.push((FileId::Environment(open.id), environment_name(open)));
         }
         files
     }
 
+    /// The unsaved changes that going on would lose.
+    pub(crate) fn at_risk(&self, next: &Next) -> Vec<(FileId, String)> {
+        let mut files = self.dirty_files();
+        match next {
+            Next::Quit => {}
+            Next::Open(_) | Next::NewCollection => {
+                files.retain(|(id, _)| *id == FileId::Collection);
+            }
+            Next::CloseTab(tab) => {
+                let tab = self.tabs.iter().find(|open| open.id == *tab);
+                let subject = tab.map(|tab| &tab.subject);
+                files.retain(|(id, _)| match id {
+                    FileId::Draft(id) => subject == Some(&Subject::Draft(*id)),
+                    _ => false,
+                });
+            }
+        }
+        files
+    }
+
     /// Do it now, or ask about unsaved changes first.
     fn go_on(&mut self, next: Next, ctx: &egui::Context) {
-        let at_risk = match next {
-            Next::Quit => !self.dirty_files().is_empty(),
-            Next::Open(_) | Next::NewCollection => {
-                self.collection.as_ref().is_some_and(|open| open.file.dirty)
-            }
-        };
-        if at_risk {
-            self.dialog = Some(Dialog::Unsaved(next));
-        } else {
+        if self.at_risk(&next).is_empty() {
             self.finish(next, ctx);
+        } else {
+            self.dialog = Some(Dialog::Unsaved(next));
         }
     }
 
@@ -443,6 +674,11 @@ impl RestmanApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Next::Open(path) => self.open(path),
+            Next::CloseTab(id) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.close_tab(index);
+                }
+            }
             Next::NewCollection => {
                 self.show_collection(OpenFile::new(Collection::new("New collection")));
                 self.show_subject(Subject::Item(ItemPath::new()), false);
@@ -467,6 +703,10 @@ impl RestmanApp {
                 }
                 None => return true,
             },
+            FileId::Draft(id) => {
+                self.adopt(id);
+                return true;
+            }
         };
         match result {
             Saved::Yes => {
@@ -496,6 +736,7 @@ impl RestmanApp {
                     self.open(path);
                 }
             }
+            FileId::Draft(_) => {}
             FileId::Environment(id) => {
                 let Some(open) = self.environment_mut(id) else {
                     return;
@@ -515,29 +756,24 @@ impl RestmanApp {
     pub(crate) fn active_file(&self) -> Option<FileId> {
         match self.tab().map(|tab| &tab.subject) {
             Some(Subject::Environment(id)) => Some(FileId::Environment(*id)),
+            Some(Subject::Draft(id)) => Some(FileId::Draft(*id)),
             _ => self.collection.as_ref().map(|_| FileId::Collection),
         }
     }
 
     fn send(&mut self, ctx: &egui::Context) {
-        let (Some(path), Some(open)) = (self.active_request().cloned(), &self.collection) else {
+        let Some((collection, path)) = self.in_context() else {
             return;
         };
-        // Files named in request bodies are looked up next to the collection.
-        let directory = open.file.path.as_deref().and_then(Path::parent);
-        let working_dir = match directory {
-            Some(directory) if !directory.as_os_str().is_empty() => directory.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
         let job = Job {
-            collection: open.content().clone(),
+            collection,
             path,
             variables: self.variables(),
             options: RunOptions {
-                working_dir,
+                working_dir: self.working_dir(),
+                cookies: self.cookies.clone(),
                 ..RunOptions::default()
             },
-            cookies: self.cookies.clone(),
         };
         let ctx = ctx.clone();
         let pending = sender::start(job, self.environment, move || ctx.request_repaint());
@@ -547,27 +783,183 @@ impl RestmanApp {
         }
     }
 
-    /// Pick up finished requests, whichever tab they belong to.
+    /// Pick up what background work has finished, whichever tab it belongs to.
     fn receive(&mut self) {
+        let mut sent = false;
         for index in 0..self.tabs.len() {
             let tab = &mut self.tabs[index];
-            let Some(pending) = &tab.pending else {
+            let Some(exchange) = tab.pending.as_ref().and_then(Pending::poll) else {
                 continue;
             };
-            let Some(exchange) = pending.poll() else {
+            let Some(pending) = tab.pending.take() else {
                 continue;
             };
-            let environment = pending.environment;
-            tab.pending = None;
-            let environment = environment.and_then(|id| self.environment_mut(id));
-            if let Some(open) = environment {
-                remember(&mut open.session, &exchange.environment_changes);
-            }
-            remember(&mut self.environments[0].session, &exchange.global_changes);
-            if let Some(open) = &mut self.collection {
-                remember(&mut open.session, &exchange.collection_changes);
-            }
+            self.remember_values(
+                pending.environment,
+                &exchange.environment_changes,
+                &exchange.collection_changes,
+                &exchange.global_changes,
+            );
+            let name = pending.item.name.clone().unwrap_or_default();
+            self.log(&name, &exchange);
+            self.history.add(pending.item, &exchange);
             self.tabs[index].reply = Some(exchange);
+            sent = true;
+        }
+        if sent {
+            self.remember_history();
+        }
+        for news in self.runner.receive() {
+            match news {
+                News::Execution(index) => {
+                    let results = self.runner.results();
+                    let lines = results.and_then(|results| results.executions.get(index));
+                    let lines = lines.map(|execution| {
+                        (execution.name.clone(), execution.exchange.console.clone())
+                    });
+                    if let Some((name, lines)) = lines {
+                        self.log_lines(&name, &lines);
+                    }
+                }
+                News::Changes(environment, changes) => self.remember_values(
+                    environment,
+                    &changes.environment,
+                    &changes.collection,
+                    &changes.globals,
+                ),
+            }
+        }
+    }
+
+    fn remember_values(
+        &mut self,
+        environment: Option<u64>,
+        environment_changes: &Changes,
+        collection_changes: &Changes,
+        global_changes: &Changes,
+    ) {
+        let environment = environment.and_then(|id| self.environment_mut(id));
+        if let Some(open) = environment {
+            remember(&mut open.session, environment_changes);
+        }
+        remember(&mut self.environments[0].session, global_changes);
+        if let Some(open) = &mut self.collection {
+            remember(&mut open.session, collection_changes);
+        }
+    }
+
+    fn log(&mut self, source: &str, exchange: &Exchange) {
+        self.log_lines(source, &exchange.console);
+    }
+
+    fn log_lines(&mut self, source: &str, lines: &[ConsoleLine]) {
+        let time = jiff::Zoned::now().strftime("%H:%M:%S").to_string();
+        self.console.extend(lines.iter().map(|line| ConsoleEntry {
+            time: time.clone(),
+            source: source.into(),
+            line: line.clone(),
+        }));
+        let excess = self.console.len().saturating_sub(CONSOLE_LIMIT);
+        self.console.drain(..excess);
+    }
+
+    fn import(&mut self, command: &str) {
+        let imported = match import_curl(command) {
+            Ok(imported) => imported,
+            // The dialog shows the reason.
+            Err(_) => return,
+        };
+        self.dialog = None;
+        self.error = None;
+        if !imported.ignored.is_empty() {
+            let ignored = imported.ignored.join(", ");
+            self.error = Some(format!(
+                "Imported, except for what has no counterpart: {ignored}"
+            ));
+        }
+        // Next to the request being looked at.
+        let parent = match self.tab().map(|tab| &tab.subject) {
+            Some(Subject::Item(path)) if !path.is_empty() => path[..path.len() - 1].to_vec(),
+            _ => ItemPath::new(),
+        };
+        if self.collection.is_some() {
+            let at = self.end_of(parent);
+            self.insert(at, Item::Request(Box::new(imported.item)));
+        } else {
+            self.open_draft(imported.item, true, false);
+        }
+    }
+
+    /// The path a new last item of a folder gets.
+    fn end_of(&self, folder: ItemPath) -> ItemPath {
+        let items = self.collection.as_ref().map(|open| &open.content().item);
+        let count = items.map_or(0, |items| match item_at(items, &folder) {
+            Some(Item::Folder(folder)) => folder.item.len(),
+            _ => items.len(),
+        });
+        [folder, vec![count]].concat()
+    }
+
+    fn show_code(&mut self) {
+        let Some((collection, path)) = self.in_context() else {
+            return;
+        };
+        let Some(Item::Request(item)) = item_at(&collection.item, &path) else {
+            return;
+        };
+        let Some(step) = step_for(&collection, item) else {
+            return;
+        };
+        match outline(&step, &self.variables()) {
+            Ok(request) => {
+                let target = Target::Curl;
+                let text = snippet(&request, target);
+                self.dialog = Some(Dialog::Code {
+                    request,
+                    target,
+                    text,
+                });
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn start_run(&mut self, ctx: &egui::Context) {
+        let Some(open) = &self.collection else { return };
+        let (collection, variables) = (open.content().clone(), self.variables());
+        let (cookies, directory) = (self.cookies.clone(), self.working_dir());
+        let ctx = ctx.clone();
+        self.runner.start(
+            collection,
+            variables,
+            self.environment,
+            cookies,
+            directory,
+            move || ctx.request_repaint(),
+        );
+    }
+
+    fn export_run(&mut self, junit: bool) {
+        let finished = self
+            .runner
+            .results()
+            .and_then(|results| results.finished.as_ref());
+        let Some(finished) = finished else { return };
+        let (name, text) = if junit {
+            (
+                "restman-report.xml",
+                finished.report.junit(&finished.summary),
+            )
+        } else {
+            (
+                "restman-report.json",
+                finished.report.json(&finished.summary),
+            )
+        };
+        if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file()
+            && let Err(error) = std::fs::write(&path, text)
+        {
+            self.error = Some(format!("cannot save {}: {error}", path.display()));
         }
     }
 
@@ -604,24 +996,29 @@ impl RestmanApp {
             }
             Command::Show { subject, preview } => self.show_subject(subject, preview),
             Command::Activate(index) => self.active = index,
-            Command::CloseTab(index) => self.close_tab(index),
+            Command::CloseTab(index) => {
+                if let Some(tab) = self.tabs.get(index) {
+                    self.go_on(Next::CloseTab(tab.id), ctx);
+                }
+            }
             Command::Add { parent, folder } => {
-                let Some(open) = &self.collection else {
+                if self.collection.is_none() {
+                    // A quick request needs no collection.
+                    if !folder {
+                        self.open_draft(new_request(), false, false);
+                    }
                     return;
-                };
-                let count = match item_at(&open.content().item, &parent) {
-                    Some(Item::Folder(folder)) => folder.item.len(),
-                    _ => open.content().item.len(),
-                };
+                }
                 let item = if folder {
                     Item::Folder(Box::new(Folder {
                         name: Some("New folder".into()),
                         ..Folder::default()
                     }))
                 } else {
-                    new_request()
+                    Item::Request(Box::new(new_request()))
                 };
-                self.insert([parent, vec![count]].concat(), item);
+                let at = self.end_of(parent);
+                self.insert(at, item);
             }
             Command::AskRename(path) => {
                 if let Some(name) = self.item_name(&path) {
@@ -677,6 +1074,11 @@ impl RestmanApp {
                     self.remap(|path| Some(path_after_move(path, &from, &target)));
                 }
             }
+            Command::Send if self.tab().is_some_and(|tab| tab.subject == Subject::Runner) => {
+                if !matches!(self.runner.state, State::Running(_)) {
+                    self.start_run(ctx);
+                }
+            }
             Command::Send => self.send(ctx),
             Command::Cancel => {
                 if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -698,10 +1100,13 @@ impl RestmanApp {
             }
             Command::SaveAll(next) => {
                 self.dialog = None;
-                let mut files = self.dirty_files();
-                if next != Next::Quit {
-                    files.retain(|(id, _)| *id == FileId::Collection);
+                // Drafts first: they end up in the collection, to be saved with it.
+                for (id, _) in self.at_risk(&next) {
+                    if let FileId::Draft(id) = id {
+                        self.adopt(id);
+                    }
                 }
+                let files = self.at_risk(&next);
                 if files.iter().all(|(id, _)| self.save(*id, false, false)) {
                     self.finish(next, ctx);
                 }
@@ -709,14 +1114,53 @@ impl RestmanApp {
             Command::Discard(next) => self.finish(next, ctx),
             Command::CloseDialog => self.dialog = None,
             Command::DismissError => self.error = None,
-            Command::ChooseBodyFile { path, field } => {
+            Command::ChooseBodyFile { subject, field } => {
                 if let Some(file) = rfd::FileDialog::new().pick_file() {
-                    self.set_body_file(&path, field, file.display().to_string());
+                    self.set_body_file(&subject, field, file.display().to_string());
                 }
             }
             Command::SaveReply => self.save_reply(),
+            Command::ShowSidebar(view) => self.sidebar = view,
+            Command::OpenHistory { index, preview } => {
+                if let Some(entry) = self.history.entries.get(index) {
+                    self.open_draft(entry.item.clone(), false, preview);
+                }
+            }
+            Command::ClearHistory => {
+                self.history.entries.clear();
+                self.remember_history();
+            }
+            Command::ToggleConsole => self.show_console = !self.show_console,
+            Command::ClearConsole => self.console.clear(),
+            Command::AskImport => self.dialog = Some(Dialog::Import(String::new())),
+            Command::Import(text) => self.import(&text),
+            Command::ShowCode => self.show_code(),
+            Command::SetUpRun(scope) => {
+                if !matches!(self.runner.state, State::Running(_)) {
+                    self.runner.scope = scope;
+                    self.runner.skipped.clear();
+                    self.runner.state = State::Setup;
+                }
+                self.show_subject(Subject::Runner, false);
+            }
+            Command::StartRun => self.start_run(ctx),
+            Command::StopRun => self.runner.stop(),
+            Command::ChooseRunData => {
+                let dialog = rfd::FileDialog::new().add_filter("Data", &["csv", "json"]);
+                if let Some(path) = dialog.pick_file() {
+                    self.error = self.runner.load_data(path).err();
+                }
+            }
+            Command::ExportRun { junit } => self.export_run(junit),
             Command::Quit => self.go_on(Next::Quit, ctx),
         }
+        // Drafts live as long as their tab.
+        let tabs = &self.tabs;
+        self.drafts.retain(|draft| {
+            tabs.iter()
+                .any(|tab| tab.subject == Subject::Draft(draft.id))
+        });
+        self.remember_workspace();
     }
 
     fn item_name(&self, path: &[usize]) -> Option<String> {
@@ -727,12 +1171,26 @@ impl RestmanApp {
         Some(item_at(&content.item, path)?.name().to_owned())
     }
 
-    fn set_body_file(&mut self, path: &[usize], field: Option<usize>, file: String) {
-        let Some(open) = &mut self.collection else {
-            return;
-        };
-        let Some(Item::Request(item)) = item_at_mut(&mut open.content_mut().item, path) else {
-            return;
+    fn set_body_file(&mut self, subject: &Subject, field: Option<usize>, file: String) {
+        let item = match subject {
+            Subject::Item(path) => {
+                let items = self
+                    .collection
+                    .as_mut()
+                    .map(|open| &mut open.content_mut().item);
+                match items.and_then(|items| item_at_mut(items, path)) {
+                    Some(Item::Request(item)) => item,
+                    _ => return,
+                }
+            }
+            Subject::Draft(id) => match self.drafts.iter_mut().find(|draft| draft.id == *id) {
+                Some(draft) => {
+                    draft.changed = true;
+                    &mut draft.item
+                }
+                None => return,
+            },
+            Subject::Environment(_) | Subject::Runner => return,
         };
         let body = item
             .request
@@ -763,9 +1221,13 @@ impl RestmanApp {
     }
 
     fn save_reply(&mut self) {
-        let response = self
-            .tab()
-            .and_then(|tab| tab.reply.as_ref()?.response.as_ref());
+        let Some(tab) = self.tab() else { return };
+        let reply = if tab.subject == Subject::Runner {
+            self.runner.selected().map(|execution| &execution.exchange)
+        } else {
+            tab.reply.as_ref()
+        };
+        let response = reply.and_then(|reply| reply.response.as_ref());
         let Some(response) = response else { return };
         let name = response
             .url
@@ -848,15 +1310,15 @@ pub(crate) fn environment_name(open: &OpenEnvironment) -> String {
     name.unwrap_or_else(|| "Untitled environment".into())
 }
 
-fn new_request() -> Item {
-    Item::Request(Box::new(RequestItem {
+fn new_request() -> RequestItem {
+    RequestItem {
         name: Some("New request".into()),
         request: RequestSpec::Full(Box::new(Request {
             method: Some("GET".into()),
             ..Request::default()
         })),
         ..RequestItem::default()
-    }))
+    }
 }
 
 /// A copy must not share the ids of the original.
