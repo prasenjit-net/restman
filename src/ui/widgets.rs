@@ -435,7 +435,8 @@ pub(crate) fn empty(ui: &mut Ui, title: &str, text: &str, buttons: impl FnOnce(&
     let height = ui.available_height();
     ui.vertical_centered(|ui| {
         ui.add_space((height * 0.42 - 34.0).max(8.0));
-        ui.set_max_width(400.0);
+        // Never wider than a narrow panel, where the text has to wrap.
+        ui.set_max_width((ui.available_width() - 28.0).clamp(0.0, 400.0));
         if !title.is_empty() {
             let title = RichText::new(title).font(theme::bold(16.0));
             ui.label(title.color(colors().ink));

@@ -2063,3 +2063,15 @@ fn results_of_a_run_can_be_searched() {
     click_in_reply(&mut harness, "A");
     harness.get_by_label("No matches");
 }
+
+#[test]
+fn the_hint_in_an_empty_sidebar_fits_it() {
+    let mut harness = window(RestmanApp::default());
+    screenshot(&mut harness, "empty");
+    let hint = harness
+        .get_by_label("Open a Postman collection to see its requests here.")
+        .rect();
+    let rail = 51.0;
+    let end = harness.get_by_label("Add or open").rect().right();
+    assert!(hint.left() > rail && hint.right() < end, "{hint:?} {end}");
+}
