@@ -6,7 +6,7 @@ use std::path::PathBuf;
 pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
     #[cfg(target_os = "windows")]
     platform::release_own_console();
-    #[allow(unused_mut, reason = "changed on macOS only")]
+    #[allow(unused_mut, reason = "not changed on Linux")]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
@@ -17,6 +17,13 @@ pub(crate) fn run(path: Option<PathBuf>) -> eframe::Result<()> {
             ),
         ..Default::default()
     };
+    // Some Vulkan drivers, such as Intel's for UHD Graphics 630, crash the
+    // process, which leaves no error to recover from. WGPU_BACKEND overrides it.
+    #[cfg(target_os = "windows")]
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        use eframe::wgpu::Backends;
+        setup.instance_descriptor.backends = (Backends::DX12 | Backends::GL).with_env();
+    }
     // The app draws its own title bar, with the system's buttons on top.
     #[cfg(target_os = "macos")]
     {
