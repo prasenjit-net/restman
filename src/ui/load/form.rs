@@ -372,44 +372,14 @@ fn limits(ui: &mut Ui, form: &mut Form, targets: Option<&Targets>) {
     for (index, limit) in form.limits.iter_mut().enumerate() {
         ui.push_id(index, |ui| {
             row(ui, if index == 0 { "Fail if" } else { "or if" }, |ui| {
-                let known = METRICS.iter().find(|(metric, _)| *metric == limit.metric);
-                let own = format!("{} response time", limit.metric);
-                let name = known.map_or(own.as_str(), |(_, name)| *name);
-                combo(ui, "Limited value", name, 168.0, |ui| {
-                    for (metric, name) in METRICS {
-                        let on = limit.metric == metric;
-                        if ui.selectable_label(on, name).clicked() && !on {
-                            let request = limit.request.take();
-                            *limit = LimitRow {
-                                request,
-                                ..LimitRow::new(metric)
-                            };
-                        }
-                    }
-                });
+                limited_value(ui, limit);
                 let sides = [(true, "above"), (false, "below")];
                 widgets::segmented(ui, &mut limit.above, &sides);
                 let valid = limit.text().parse::<crate::load::Limit>().is_ok();
                 let hint = LimitRow::new(&limit.metric).value;
                 text(ui, "Limit", &mut limit.value, &hint, valid);
                 ui.label("for");
-                let every = "all requests";
-                let chosen = limit.request.clone().unwrap_or_else(|| every.into());
-                let width = (ui.available_width() - 40.0).clamp(90.0, 170.0);
-                combo(ui, "Limited requests", &chosen, width, |ui| {
-                    if ui
-                        .selectable_label(limit.request.is_none(), every)
-                        .clicked()
-                    {
-                        limit.request = None;
-                    }
-                    for name in targets.iter().flat_map(|targets| &targets.requests) {
-                        let on = limit.request.as_ref() == Some(name);
-                        if ui.selectable_label(on, name).clicked() {
-                            limit.request = Some(name.clone());
-                        }
-                    }
-                });
+                limited_requests(ui, limit, targets);
                 if widgets::close_button(ui, "Remove limit").clicked() {
                     remove = Some(index);
                 }
@@ -425,6 +395,45 @@ fn limits(ui: &mut Ui, form: &mut Form, targets: Option<&Targets>) {
         }
         if form.limits.is_empty() {
             ui.weak("Without limits, the test fails if any request fails");
+        }
+    });
+}
+
+/// What the limit is for, such as the p95 response time.
+fn limited_value(ui: &mut Ui, limit: &mut LimitRow) {
+    let known = METRICS.iter().find(|(metric, _)| *metric == limit.metric);
+    let own = format!("{} response time", limit.metric);
+    let name = known.map_or(own.as_str(), |(_, name)| *name);
+    combo(ui, "Limited value", name, 168.0, |ui| {
+        for (metric, name) in METRICS {
+            let on = limit.metric == metric;
+            if ui.selectable_label(on, name).clicked() && !on {
+                let request = limit.request.take();
+                *limit = LimitRow {
+                    request,
+                    ..LimitRow::new(metric)
+                };
+            }
+        }
+    });
+}
+
+fn limited_requests(ui: &mut Ui, limit: &mut LimitRow, targets: Option<&Targets>) {
+    let every = "all requests";
+    let chosen = limit.request.clone().unwrap_or_else(|| every.into());
+    let width = (ui.available_width() - 40.0).clamp(90.0, 170.0);
+    combo(ui, "Limited requests", &chosen, width, |ui| {
+        if ui
+            .selectable_label(limit.request.is_none(), every)
+            .clicked()
+        {
+            limit.request = None;
+        }
+        for name in targets.iter().flat_map(|targets| &targets.requests) {
+            let on = limit.request.as_ref() == Some(name);
+            if ui.selectable_label(on, name).clicked() {
+                limit.request = Some(name.clone());
+            }
         }
     });
 }
