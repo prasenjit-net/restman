@@ -35,6 +35,43 @@ The runner takes Newman's `--ssl-client-cert`, `--ssl-client-key`,
 as well as `--proxy` and `--http-version`. `HTTP_PROXY`, `HTTPS_PROXY` and
 `NO_PROXY` are respected.
 
+## Load tests
+
+`restman load` sends a collection's requests as many users at once, scripts
+included, and reports response times, failures and throughput:
+
+```sh
+restman load api.json --users 50 --ramp-up 30s --duration 5m
+restman load api.json --setup "Log in" --fail-if "p95>500ms" --fail-if "failed>1%"
+restman load --config load.yaml --report result.json
+```
+
+- A request fails without a response, or if a test in its post-response script
+  does. Any status counts as a response; test for it in a script.
+- Response times are HTTP only. Scripts and opening connections do not count.
+- Every iteration starts with the same variables and cookies, so nothing leaks
+  into the next one. `--setup` runs a login once for all, and `--keep user` lets
+  each user stay logged in.
+- The exit code is 1 if a request failed or a limit was broken, for use in CI.
+
+A YAML file can hold any of the options by their long names. `${NAME}` is taken
+from the environment, so that it can be shared without secrets:
+
+```yaml
+collection: shop.postman_collection.json
+env-var:
+  api_key: ${SHOP_API_KEY}
+stage:
+  - 1m: 50
+  - 5m: 50
+  - 30s: 0
+fail-if:
+  - p95>500ms
+  - failed>1%
+```
+
+`restman load --help` lists everything. Only test servers you are allowed to.
+
 ## In the app
 
 Request and response side by side, with part of the JSON folded:

@@ -7,14 +7,16 @@ use crate::{
     step_for,
 };
 use restman_collection::{Collection, RequestItem};
-use restman_sandbox::{Assertion, Sandbox, SandboxError, Script, ScriptFailure};
+use restman_sandbox::{Assertion, Outcome, Sandbox, SandboxError, Script, ScriptFailure};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     path::PathBuf,
     ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::watch;
 
 #[derive(Clone, Debug)]
 pub struct RunOptions {
@@ -95,6 +97,7 @@ pub enum Event<'a> {
     /// The server asked for Digest credentials, so the request goes out again.
     Answering {
         request: &'a PreparedRequest,
+        challenge: &'a Response,
     },
     Received {
         response: &'a Response,
@@ -122,7 +125,10 @@ pub enum Event<'a> {
         listen: &'a str,
         failure: &'a ScriptFailure,
     },
-    RequestFinished,
+    RequestFinished {
+        /// How long its scripts ran, including requests they waited for.
+        scripts: Duration,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -170,46 +176,30 @@ pub async fn run(
     }
     let iterations = options.iterations.unwrap_or(options.data.len().max(1));
     let started = Instant::now();
+    let engine = ScriptEngine::default();
     let mut run = Run {
         collection: collection.name(),
         iterations,
         variables,
         options,
         client: Client::with_cookies(options.client.clone(), options.cookies.clone()),
-        sandbox: None,
+        engine: &engine,
+        user: 1,
+        stop: None,
+        first: true,
         summary: Summary::default(),
+        script_times: ScriptTimes::default(),
         report: &mut report,
     };
-    let mut first = true;
-    'run: for number in 1..=iterations {
-        run.summary.iterations = number;
+    for number in 1..=iterations {
         run.variables.data = options
             .data
             .get(number - 1)
             .or(options.data.last())
             .cloned()
             .unwrap_or_default();
-        (run.report)(Event::IterationStarted {
-            number,
-            of: iterations,
-        });
-        let mut position = 0;
-        while let Some(step) = steps.get(position) {
-            if !first && !options.delay.is_zero() {
-                tokio::time::sleep(options.delay).await;
-            }
-            first = false;
-            let failures = run.summary.failures();
-            let next = run.step(step, number).await?;
-            if options.bail && run.summary.failures() > failures {
-                break 'run;
-            }
-            position = match next {
-                Next::InOrder => position + 1,
-                // An unknown name ends the iteration, as `null` does.
-                Next::Named(name) => find(&steps, &name).unwrap_or(steps.len()),
-                Next::Stop => steps.len(),
-            };
+        if !run.iteration(&steps, number).await? {
+            break;
         }
     }
     run.summary.duration = started.elapsed();
@@ -228,17 +218,22 @@ pub async fn send(
     let step = &step_for(collection, item)
         .ok_or_else(|| UnknownFolder(item.name.clone().unwrap_or_default()))?;
     let started = Instant::now();
+    let engine = ScriptEngine::default();
     let mut run = Run {
         collection: collection.name(),
         iterations: 1,
         variables,
         options,
         client: Client::with_cookies(options.client.clone(), options.cookies.clone()),
-        sandbox: None,
+        engine: &engine,
+        user: 1,
+        stop: None,
+        first: true,
         summary: Summary {
             iterations: 1,
             ..Summary::default()
         },
+        script_times: ScriptTimes::default(),
         report: &mut report,
     };
     run.step(step, 1).await?;
@@ -272,21 +267,149 @@ fn find(steps: &[Step], wanted: &str) -> Option<usize> {
         .or_else(|| steps.iter().rposition(|step| step.name() == wanted))
 }
 
-struct Run<'a> {
-    collection: &'a str,
-    iterations: usize,
-    variables: &'a mut Variables,
-    options: &'a RunOptions,
-    client: Client,
-    /// Started by the first script.
-    sandbox: Option<Sandbox>,
-    summary: Summary,
-    report: &'a mut dyn FnMut(Event<'_>),
+/// Runs scripts, for one user after another. Started by the first script.
+#[derive(Default)]
+pub(crate) struct ScriptEngine {
+    sandbox: tokio::sync::Mutex<Option<Sandbox>>,
+}
+
+/// Time a user's scripts took.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScriptTimes {
+    /// Until the engine was free.
+    pub(crate) waited: Duration,
+    pub(crate) ran: Duration,
+}
+
+impl ScriptEngine {
+    /// Start now, so that the first script does not have to wait.
+    pub(crate) async fn start(&self) -> Result<(), SandboxError> {
+        *self.sandbox.lock().await = Some(Sandbox::new()?);
+        Ok(())
+    }
+
+    pub(crate) async fn forget_user(&self, user: u32) {
+        if let Some(sandbox) = &mut *self.sandbox.lock().await {
+            sandbox.forget_user(user);
+        }
+    }
+
+    async fn execute(
+        &self,
+        user: u32,
+        script: &Script,
+        host: &mut ScriptHost<'_>,
+        times: &mut ScriptTimes,
+    ) -> Result<Outcome, SandboxError> {
+        let asked = Instant::now();
+        let mut sandbox = self.sandbox.lock().await;
+        let started = Instant::now();
+        times.waited += started - asked;
+        let sandbox = match &mut *sandbox {
+            Some(sandbox) => sandbox,
+            empty => empty.insert(Sandbox::new()?),
+        };
+        sandbox.switch_user(user);
+        let outcome = sandbox.execute(script, host).await;
+        times.ran += started.elapsed();
+        outcome
+    }
+}
+
+/// Tells users of a load test to come to an end.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<watch::Sender<bool>>);
+
+impl Stop {
+    pub fn set(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_set(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub async fn wait(&self) {
+        // Fails only without a sender, but `self` is one.
+        let _ = self.0.subscribe().wait_for(|&stop| stop).await;
+    }
+}
+
+/// One user going through a collection.
+pub(crate) struct Run<'a> {
+    pub(crate) collection: &'a str,
+    pub(crate) iterations: usize,
+    pub(crate) variables: &'a mut Variables,
+    pub(crate) options: &'a RunOptions,
+    pub(crate) client: Client,
+    pub(crate) engine: &'a ScriptEngine,
+    /// Tells users of the engine apart.
+    pub(crate) user: u32,
+    /// Checked before every request.
+    pub(crate) stop: Option<&'a Stop>,
+    /// Nothing was sent yet.
+    pub(crate) first: bool,
+    pub(crate) summary: Summary,
+    pub(crate) script_times: ScriptTimes,
+    pub(crate) report: &'a mut dyn FnMut(Event<'_>),
 }
 
 impl Run<'_> {
+    /// Go through the requests once. False if the run ends here.
+    pub(crate) async fn iteration(
+        &mut self,
+        steps: &[Step<'_>],
+        number: usize,
+    ) -> Result<bool, SandboxError> {
+        self.summary.iterations += 1;
+        (self.report)(Event::IterationStarted {
+            number,
+            of: self.iterations,
+        });
+        let mut position = 0;
+        while let Some(step) = steps.get(position) {
+            if !self.first && !self.pause(self.options.delay).await {
+                return Ok(false);
+            }
+            self.first = false;
+            let failures = self.summary.failures();
+            let next = self.step(step, number).await?;
+            if self.options.bail && self.summary.failures() > failures {
+                return Ok(false);
+            }
+            position = match next {
+                Next::InOrder => position + 1,
+                // An unknown name ends the iteration, as `null` does.
+                Next::Named(name) => find(steps, &name).unwrap_or(steps.len()),
+                Next::Stop => steps.len(),
+            };
+        }
+        Ok(true)
+    }
+
+    /// Wait. False if it is time to stop.
+    pub(crate) async fn pause(&self, duration: Duration) -> bool {
+        let Some(stop) = self.stop else {
+            if !duration.is_zero() {
+                tokio::time::sleep(duration).await;
+            }
+            return true;
+        };
+        if duration.is_zero() {
+            // Requests may all be skipped, which never waits for anything.
+            tokio::task::yield_now().await;
+        } else if !stop.is_set() {
+            tokio::select! {
+                () = tokio::time::sleep(duration) => {}
+                () = stop.wait() => {}
+            }
+        }
+        !stop.is_set()
+    }
+
     async fn step(&mut self, step: &Step<'_>, iteration: usize) -> Result<Next, SandboxError> {
         (self.report)(Event::RequestStarted { step });
+        let scripts = self.script_times.ran;
         // Pre-request scripts change this copy.
         let mut item = step.item.clone();
         let mut next = Next::InOrder;
@@ -297,7 +420,9 @@ impl Run<'_> {
             .await?;
         if before.skipped {
             (self.report)(Event::Skipped);
-            (self.report)(Event::RequestFinished);
+            (self.report)(Event::RequestFinished {
+                scripts: self.script_times.ran - scripts,
+            });
             return Ok(next);
         }
         if before.ran
@@ -336,7 +461,9 @@ impl Run<'_> {
         };
         self.scripts(step, "test", iteration, &mut request, response, &mut next)
             .await?;
-        (self.report)(Event::RequestFinished);
+        (self.report)(Event::RequestFinished {
+            scripts: self.script_times.ran - scripts,
+        });
         Ok(next)
     }
 
@@ -356,7 +483,7 @@ impl Run<'_> {
             summary.requests += 1;
             summary.received += challenge.transferred;
             summary.response_time += challenge.timings.total;
-            report(Event::Answering { request });
+            report(Event::Answering { request, challenge });
         };
         let response = digest::send(
             &mut self.client,
@@ -410,16 +537,13 @@ impl Run<'_> {
                 owner: owner.into(),
                 timeout: self.options.script_timeout,
             };
-            let sandbox = match &mut self.sandbox {
-                Some(sandbox) => sandbox,
-                empty => empty.insert(Sandbox::new()?),
-            };
             let mut host = ScriptHost {
                 client: &mut self.client,
                 summary: &mut self.summary,
                 report: &mut *self.report,
             };
-            let outcome = sandbox.execute(&script, &mut host).await?;
+            let (user, times) = (self.user, &mut self.script_times);
+            let outcome = self.engine.execute(user, &script, &mut host, times).await?;
             for failure in &outcome.failures {
                 self.script_failed(listen, failure);
             }

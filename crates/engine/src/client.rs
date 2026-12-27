@@ -23,6 +23,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tokio::runtime::Handle;
 
 const DEFAULT_MAX_REDIRECTS: usize = 10;
 
@@ -143,6 +144,10 @@ pub struct Client {
     pub(crate) cookies: CookieJar,
     tls: Tls,
     idle: HashMap<Destination, Idle>,
+    /// Where to do the work, if not where `send` is called.
+    network: Option<Handle>,
+    /// How long answers have waited to be picked up from there.
+    pub(crate) delayed: Duration,
 }
 
 /// What a connection must have in common with a request to carry it. Proxy and
@@ -191,7 +196,52 @@ impl Client {
         }
     }
 
+    /// Send and time requests on another runtime, where nothing gets in the way.
+    pub(crate) fn on(self, network: Handle) -> Self {
+        Self {
+            network: Some(network),
+            ..self
+        }
+    }
+
+    /// Another client with the same options, but with connections and cookies
+    /// of its own.
+    pub(crate) fn separate(&self) -> Self {
+        Self {
+            options: self.options.clone(),
+            cookies: self.cookies.separate(),
+            tls: self.tls.clone(),
+            network: self.network.clone(),
+            ..Self::default()
+        }
+    }
+
     pub async fn send(
+        &mut self,
+        request: &PreparedRequest,
+        behavior: &Behavior,
+    ) -> Result<Response, SendError> {
+        let Some(network) = self.network.clone() else {
+            return self.send_here(request, behavior).await;
+        };
+        let (request, behavior) = (request.clone(), behavior.clone());
+        // Lost if the caller gives up, which ends its connections, too.
+        let mut client = std::mem::take(self);
+        let task = network.spawn(async move {
+            let outcome = client.send_here(&request, &behavior).await;
+            (client, outcome, Instant::now())
+        });
+        let _stop = AbortOnDrop(task.abort_handle());
+        let (client, outcome, ready) = match task.await {
+            Ok(done) => done,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        };
+        *self = client;
+        self.delayed += ready.elapsed();
+        outcome
+    }
+
+    async fn send_here(
         &mut self,
         request: &PreparedRequest,
         behavior: &Behavior,
@@ -279,7 +329,7 @@ impl Client {
                     verify,
                     version,
                     &self.options,
-                    &mut self.tls,
+                    &self.tls,
                     &mut timings,
                 )
                 .await?;

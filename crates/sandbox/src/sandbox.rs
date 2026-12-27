@@ -93,15 +93,22 @@ pub struct Outcome {
 
 /// A script engine, reused for all scripts of a run because loading Postman's
 /// libraries takes a noticeable moment.
+///
+/// Several users can take turns with one. Globals that a script creates by
+/// assigning to an undeclared name are only seen by later scripts of the same
+/// user.
 pub struct Sandbox {
     // Dropped in this order: functions must go before their runtime.
     entry: Option<Entry>,
     executions: u64,
+    user: u32,
 }
 
 struct Entry {
     dispatch: Persistent<Function<'static>>,
     fire: Persistent<Function<'static>>,
+    switch_user: Persistent<Function<'static>>,
+    forget: Persistent<Function<'static>>,
     context: Context,
     _runtime: Runtime,
     shared: Rc<Shared>,
@@ -112,7 +119,21 @@ impl Sandbox {
         Ok(Self {
             entry: Some(Entry::new()?),
             executions: 0,
+            user: 0,
         })
+    }
+
+    /// Whose scripts come next. An engine starts out with user 0, whose globals
+    /// are dropped when another one takes over.
+    pub fn switch_user(&mut self, user: u32) {
+        self.user = user;
+    }
+
+    /// Drop the globals of a user.
+    pub fn forget_user(&mut self, user: u32) {
+        if let Some(entry) = &self.entry {
+            entry.enter(&entry.forget, user);
+        }
     }
 
     pub async fn execute(
@@ -126,6 +147,7 @@ impl Sandbox {
             Some(entry) => entry,
             None => Entry::new()?,
         };
+        entry.enter(&entry.switch_user, self.user);
         let (outcome, intact) = entry.execute(&id, script, host).await;
         // An interrupted engine may be left half way through anything.
         if intact {
@@ -145,7 +167,7 @@ impl Entry {
         let state = shared.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || state.must_stop())));
         let context = Context::full(&runtime).map_err(engine_error)?;
-        let (dispatch, fire) = context
+        let [fire, dispatch, switch_user, forget] = context
             .with(|ctx| {
                 let start = || {
                     let install_host: Function = ctx.eval(HOST)?;
@@ -162,18 +184,20 @@ impl Entry {
                         .map(|function| Persistent::save(&ctx, function))
                         .ok_or("the host script returned too little".to_owned())
                 };
-                let fire = save()?;
-                Ok((save()?, fire))
+                Ok([save()?, save()?, save()?, save()?])
             })
             .map_err(SandboxError)?;
         let entry = Self {
             dispatch,
             fire,
+            switch_user,
+            forget,
             context,
             _runtime: runtime,
             shared,
         };
         entry.dispatch(&json!(["initialize", {}]));
+        entry.enter(&entry.switch_user, 0_u32);
         entry.shared.outbox.borrow_mut().clear();
         Ok(entry)
     }

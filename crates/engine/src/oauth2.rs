@@ -68,11 +68,21 @@ impl Token {
 
 /// Tokens received so far, shared by everyone holding a clone.
 #[derive(Clone, Debug, Default)]
-pub struct Tokens(Arc<Mutex<HashMap<String, Token>>>);
+pub struct Tokens {
+    received: Arc<Mutex<HashMap<String, Token>>>,
+    /// Held while getting a token, so that users who need the same one wait for
+    /// it instead of all asking.
+    pending: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
 
 impl Tokens {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Token>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.received.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn turn(&self, key: String) -> Arc<tokio::sync::Mutex<()>> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.entry(key).or_default().clone()
     }
 
     /// The token received for these settings.
@@ -117,6 +127,11 @@ pub(crate) async fn ensure_token(
         return Ok(Some(auth));
     }
     let settings = Settings::new(auth, variables);
+    let turn = tokens.turn(settings.key());
+    let _turn = turn.lock().await;
+    if let Some(auth) = tokens.fill(auth, variables) {
+        return Ok(Some(auth));
+    }
     let expired = tokens.get(auth, variables);
     let has_token = !settings.param("accessToken").is_empty();
     let unattended = matches!(

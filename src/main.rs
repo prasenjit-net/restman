@@ -5,6 +5,7 @@ mod code;
 mod files;
 mod format;
 mod history;
+mod load;
 mod model;
 mod platform;
 mod report;
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
     let cli = cli::Cli::parse();
     match cli.command {
         Some(cli::Command::Run(args)) => return runner::run(&args),
+        Some(cli::Command::Load(args)) => return load::run(*args),
         Some(cli::Command::Licenses) => {
             println!("{}", restman_engine::SANDBOX_LICENSE);
             println!(

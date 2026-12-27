@@ -46,6 +46,11 @@ fn format_error(path: &Path, source: FormatError) -> StoreError {
     }
 }
 
+/// Save a file made for others, all at once or not at all.
+pub fn save_text(path: &Path, text: &str) -> Result<(), StoreError> {
+    save(path, Ok(text.into()))
+}
+
 /// Save data of the app itself, readable by the user only since it may contain
 /// credentials.
 pub fn save_private(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {

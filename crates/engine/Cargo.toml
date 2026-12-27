@@ -13,6 +13,8 @@ cookie_store = { version = "0.22", default-features = false }
 time = { version = "0.3", features = ["formatting"] }
 fastrand = "2"
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hdrhistogram = { version = "7", default-features = false }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -27,7 +29,7 @@ rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "sync", "time", "rt"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
