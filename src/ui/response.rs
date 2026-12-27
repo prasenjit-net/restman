@@ -19,7 +19,7 @@ use eframe::egui::{
     vec2,
 };
 use restman_engine::{CookieJar, Response};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
 pub(crate) fn show(ui: &mut Ui, tab: &mut Tab, cookies: &CookieJar, commands: &mut Vec<Command>) {
     if tab.pending.is_some() {
@@ -820,20 +820,24 @@ fn details(ui: &mut Ui, reply: &Exchange) {
         if let Some(response) = &reply.response {
             heading(ui, "Timing");
             let timings = &response.timings;
-            let rows = [
-                ("Name lookup", timings.dns),
-                ("Connect", timings.connect),
-                ("TLS", timings.tls),
-                ("Waiting", timings.first_byte),
-                ("Download", timings.download),
-                ("Total", timings.total),
-            ]
-            .map(|(name, time)| {
-                (
-                    name.into(),
-                    format!("{:.1} ms", time.as_secs_f64() * 1000.0),
-                )
-            });
+            let time = |name: &str, time: Duration| {
+                let milliseconds = time.as_secs_f64() * 1000.0;
+                (name.to_owned(), format!("{milliseconds:.1} ms"))
+            };
+            let mut rows = if timings.reused {
+                vec![("Connection".to_owned(), "Reused".to_owned())]
+            } else {
+                vec![
+                    time("Name lookup", timings.dns),
+                    time("Connect", timings.connect),
+                    time("TLS", timings.tls),
+                ]
+            };
+            rows.extend([
+                time("Waiting", timings.first_byte),
+                time("Download", timings.download),
+                time("Total", timings.total),
+            ]);
             table(ui, &rows);
             if !response.redirects.is_empty() {
                 ui.add_space(8.0);

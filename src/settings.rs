@@ -121,6 +121,7 @@ impl Settings {
                 })
                 .collect(),
             extra_roots: path(&self.extra_roots),
+            ..ClientOptions::default()
         }
     }
 

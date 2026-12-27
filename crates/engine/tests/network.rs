@@ -26,6 +26,16 @@ async fn send(options: &ClientOptions, url: &str) -> Result<Response, SendError>
     client.send(&get(url), &Behavior::default()).await
 }
 
+/// Send twice with one client; the answer to the second.
+async fn send_again(options: &ClientOptions, url: &str) -> Response {
+    let mut client = Client::new(options.clone());
+    let first = client.send(&get(url), &Behavior::default()).await.unwrap();
+    assert!(!first.timings.reused);
+    let second = client.send(&get(url), &Behavior::default()).await.unwrap();
+    assert!(second.timings.reused);
+    second
+}
+
 struct Authority {
     certificate: rcgen::Certificate,
     issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
@@ -156,6 +166,10 @@ async fn client_certificates_and_http2_work_together() {
     let response = send(&options, &old_url).await.unwrap();
     assert_eq!(response.version, "HTTP/1.1");
 
+    for (url, version) in [(&url, "HTTP/2"), (&old_url, "HTTP/1.1")] {
+        assert_eq!(send_again(&options, url).await.version, version);
+    }
+
     options.http_version = HttpVersion::Http2;
     assert!(send(&options, &url).await.is_ok());
     assert!(send(&options, &old_url).await.is_err());
@@ -180,11 +194,33 @@ async fn http2_works_without_tls_when_asked_for() {
         http_version: HttpVersion::Http2,
         ..ClientOptions::default()
     };
-    let response = send(&options, &format!("http://127.0.0.1:{port}/")).await;
-    assert_eq!(
-        text(&response.unwrap()),
-        format!("HTTP/2.0 127.0.0.1:{port} ping")
-    );
+    let response = send_again(&options, &format!("http://127.0.0.1:{port}/")).await;
+    assert_eq!(text(&response), format!("HTTP/2.0 127.0.0.1:{port} ping"));
+}
+
+#[tokio::test]
+async fn an_unverified_connection_does_not_serve_verified_requests() {
+    let authority = Authority::new();
+    let port = secure_server(&authority, &["http/1.1"]).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (certificate, key) = authority.issue("client");
+    let both = certificate.pem() + &key.serialize_pem();
+    let mut client = Client::new(ClientOptions {
+        certificates: vec![ClientCertificate {
+            matches: vec!["*".into()],
+            certificate: write(directory.path(), "both.pem", &both),
+            ..ClientCertificate::default()
+        }],
+        ..ClientOptions::default()
+    });
+    let request = get(&format!("https://localhost:{port}/"));
+    let lenient = Behavior {
+        strict_ssl: Some(false),
+        ..Behavior::default()
+    };
+    client.send(&request, &lenient).await.unwrap();
+    let strict = client.send(&request, &Behavior::default()).await;
+    assert!(matches!(strict, Err(SendError::Tls { .. })));
 }
 
 /// Tunnels for those with the right password.
@@ -229,6 +265,10 @@ async fn requests_go_through_a_proxy_unless_bypassed() {
     assert_eq!(received.target, "http://unknown.invalid/x?y");
     assert_eq!(received.header("host"), Some("unknown.invalid"));
     assert_eq!(received.header("proxy-authorization"), Some("Basic YTpi"));
+    // Each host has a connection of its own, and it stays the proxy's.
+    let response = send_again(&options, "http://other.invalid/z").await;
+    assert_eq!(text(&response), "from proxy");
+    assert_eq!(proxy.received()[2].target, "http://other.invalid/z");
     let direct = Server::accepting();
     options.proxy.bypass = "127.0.0.1".into();
     send(&options, &direct.url()).await.unwrap();
@@ -255,6 +295,7 @@ async fn requests_go_through_a_proxy_unless_bypassed() {
     };
     let response = send(&options, &url).await.unwrap();
     assert_eq!(text(&response), format!("HTTP/2.0 localhost:{port} ping"));
+    send_again(&options, &url).await;
 
     options.proxy = ProxySettings::single(&format!("127.0.0.1:{tunnel}"), "");
     let error = send(&options, &url).await.unwrap_err().to_string();
