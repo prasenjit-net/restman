@@ -1,6 +1,6 @@
 //! The result of a load test, written by the command and shown by the app.
 use super::{
-    console::{count, grouped},
+    console::{count, grouped, time},
     values::duration_text,
 };
 use restman_engine::{LoadProgress, LoadResult, Point, ReasonKind, RequestStats};
@@ -32,7 +32,13 @@ pub(crate) struct Report {
     pub(crate) passed: bool,
     /// Ended early by the user.
     pub(crate) stopped: bool,
+    /// The limit that ended it early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) aborted: Option<String>,
     pub(crate) iterations: u64,
+    /// With a fixed rate only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pace: Option<Pace>,
     #[serde(default)]
     pub(crate) limits: Vec<Limited>,
     #[serde(default)]
@@ -43,6 +49,19 @@ pub(crate) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) by_scripts: Option<Request>,
     pub(crate) timeline: Vec<Moment>,
+}
+
+/// Whether iterations started when they were due.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Pace {
+    pub(crate) planned: u64,
+    pub(crate) started: u64,
+    /// Part of `started`, but noticeably after their time.
+    pub(crate) late: u64,
+    /// How long after their time they started, on average and at most.
+    pub(crate) average: f64,
+    pub(crate) max: f64,
 }
 
 /// A limit and what came of it.
@@ -208,6 +227,17 @@ impl Request {
         self.failed as f64 * 100.0 / self.count.max(1) as f64
     }
 
+    /// `p50 91, p99 300 ms`, or with both units where they differ.
+    pub(crate) fn spread(&self) -> String {
+        let median = time(self.percentile(50.0));
+        let slow = time(self.percentile(99.0));
+        let median = match (median.split_once(' '), slow.split_once(' ')) {
+            (Some((number, unit)), Some((_, other))) if unit == other => number,
+            _ => median.as_str(),
+        };
+        format!("p50 {median}, p99 {slow}")
+    }
+
     fn update(&mut self, stats: &RequestStats, elapsed: Duration) {
         let percents = self.percentiles.keys().filter_map(|name| {
             let percent = name.strip_prefix('p')?.parse().ok()?;
@@ -282,6 +312,23 @@ impl Request {
     }
 }
 
+impl Moment {
+    /// Requests per second.
+    pub(crate) fn rate(&self) -> f64 {
+        self.count as f64 / self.length.max(0.001)
+    }
+}
+
+impl Reason {
+    /// With the name of the test.
+    pub(crate) fn text(&self) -> String {
+        match &self.test {
+            Some(test) => format!("{test}: {}", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
 impl From<&Point> for Moment {
     fn from(point: &Point) -> Self {
         Self {
@@ -316,7 +363,8 @@ impl Report {
 
     /// How many users for how long: "50 users for 5m".
     pub(crate) fn outline(&self) -> String {
-        let mut text = count(self.users as u64, "user");
+        let users = count(self.users as u64, "user");
+        let mut text = self.rate().unwrap_or_else(|| users.clone());
         let set = |name: &str| self.settings.get(name).and_then(Value::as_u64);
         let ramps = ["ramp-up", "ramp-down", "stage"];
         if ramps.iter().any(|name| self.settings.contains_key(*name)) {
@@ -332,12 +380,29 @@ impl Report {
         if let Some(iterations) = set("iterations-per-user") {
             text.push_str(&format!(", {} each", count(iterations, "iteration")));
         }
+        if self.rate().is_some() {
+            text.push_str(&format!(", at most {users}"));
+        }
         text
+    }
+
+    /// `200 iterations/s`, if the rate was fixed.
+    pub(crate) fn rate(&self) -> Option<String> {
+        let rate = match self.settings.get("rate")? {
+            Value::String(rate) => rate.clone(),
+            rate => rate.to_string(),
+        };
+        let (number, unit) = rate.split_once('/').unwrap_or((&rate, "s"));
+        Some(format!("{} iterations/{unit}", number.trim()))
     }
 
     /// The outcome in a sentence.
     pub(crate) fn verdict(&self) -> String {
-        let end = if self.stopped { ", stopped early" } else { "" };
+        let end = match (&self.aborted, self.stopped) {
+            (Some(_), _) => ", ended early",
+            (None, true) => ", stopped early",
+            (None, false) => "",
+        };
         let broken = self.limits.iter().filter(|limit| limit.broken).count();
         if self.passed {
             format!("Passed{end}")
@@ -353,6 +418,44 @@ impl Report {
                 count(all, "request")
             )
         }
+    }
+
+    /// The outcome and its reason, for people who look at the whole report.
+    pub(crate) fn explanation(&self) -> String {
+        let total = &self.total;
+        let all = count(total.count, "request");
+        let failed = match total.failed {
+            0 => format!("No request failed out of {}.", grouped(total.count)),
+            1 => format!("1 of {all} failed."),
+            failed => format!("{} of {all} failed.", grouped(failed)),
+        };
+        if let Some(limit) = &self.aborted {
+            return format!(
+                "The test ended early, because {limit} was true for too long. {failed}"
+            );
+        }
+        let broken = self.limits.iter().filter(|limit| limit.broken).count();
+        match (self.limits.len(), broken) {
+            (0, _) if total.count == 0 => "No request was completed.".into(),
+            (0, _) => failed,
+            (1, 0) => format!("The limit was kept. {failed}"),
+            (2, 0) => format!("Both limits were kept. {failed}"),
+            (all, 0) => format!("All {all} limits were kept. {failed}"),
+            (1, _) => format!("The limit was broken. {failed}"),
+            (all, 1) => format!("1 of {all} limits was broken. {failed}"),
+            (all, broken) => format!("{broken} of {all} limits were broken. {failed}"),
+        }
+    }
+
+    /// Whether it did not take as long as planned.
+    pub(crate) fn is_cut(&self) -> bool {
+        self.stopped || self.aborted.is_some()
+    }
+
+    /// The settings to show, without those that say where results go.
+    pub(crate) fn shown_settings(&self) -> impl Iterator<Item = (&String, &Value)> {
+        let settings = self.settings.iter();
+        settings.filter(|(name, _)| !["report", "html", "progress"].contains(&name.as_str()))
     }
 
     /// Follow a running test, in the app.
@@ -402,6 +505,13 @@ impl Report {
         self.seconds = seconds(elapsed);
         self.stopped = result.stopped;
         self.iterations = result.iterations;
+        self.pace = result.pace.as_ref().map(|pace| Pace {
+            planned: pace.planned,
+            started: pace.started,
+            late: pace.late,
+            average: millis(pace.delays.average()),
+            max: millis(pace.delays.max()),
+        });
         self.total.update(&result.total, elapsed);
         self.total.forget_details();
         for (request, stats) in self.requests.iter_mut().zip(&result.requests) {
@@ -436,6 +546,38 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn units_are_not_repeated() {
+        let mut request = Request {
+            percentiles: [("p50".to_owned(), 91.0), ("p99".to_owned(), 300.0)].into(),
+            ..Request::default()
+        };
+        assert_eq!(request.spread(), "p50 91, p99 300 ms");
+        request.percentiles.insert("p99".into(), 1300.0);
+        assert_eq!(request.spread(), "p50 91 ms, p99 1.3 s");
+    }
+
+    #[test]
+    fn the_verdict_gives_the_reason() {
+        let mut report = Report {
+            total: Request {
+                count: 1200,
+                ..Request::default()
+            },
+            ..Report::default()
+        };
+        assert_eq!(report.explanation(), "No request failed out of 1,200.");
+        report.total.failed = 3;
+        assert_eq!(report.explanation(), "3 of 1,200 requests failed.");
+        let limit = |broken| Limited {
+            broken,
+            ..Limited::default()
+        };
+        report.limits = vec![limit(true), limit(false)];
+        let expected = "1 of 2 limits was broken. 3 of 1,200 requests failed.";
+        assert_eq!(report.explanation(), expected);
+    }
 
     #[test]
     fn a_growing_moment_replaces_itself() {

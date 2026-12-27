@@ -44,7 +44,8 @@ included, and reports response times, failures and throughput:
 ```sh
 restman load api.json --users 50 --ramp-up 30s --duration 5m
 restman load api.json --setup "Log in" --fail-if "p95>500ms" --fail-if "failed>1%"
-restman load --config load.yaml --report result.json
+restman load api.json --rate 200/s --duration 5m --abort-if "failed>20%"
+restman load --config load.yaml --report result.json --html result.html
 ```
 
 - A request fails without a response, or if a test in its post-response script
@@ -53,6 +54,10 @@ restman load --config load.yaml --report result.json
 - Every iteration starts with the same variables and cookies, so nothing leaks
   into the next one. `--setup` runs a login once for all, and `--keep user` lets
   each user stay logged in.
+- `--rate` starts iterations at a fixed rate, however slow the server is, with as
+  many users as that needs. The report tells if some started late.
+- `--abort-if` ends a hopeless test early.
+- `--html` writes the report as a web page to send to others.
 - The exit code is 1 if a request failed or a limit was broken, for use in CI.
 
 A YAML file can hold any of the options by their long names. `${NAME}` is taken
@@ -83,6 +88,7 @@ collection, folder or request, or the gauge at the left edge:
   asking.
 - Click a request in the report to see only its failures, tests, status codes
   and response times. Point at a chart to read the values of that second.
+- *Compare* shows what changed since an earlier test, for each request.
 - The latest 100 reports are kept. *Open report…* also shows those that
   `restman load --report` has written, for example in CI.
 - *Save as YAML…* and *Copy command* take the settings to the command line.

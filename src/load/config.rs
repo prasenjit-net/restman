@@ -12,13 +12,14 @@ use std::{
 pub(crate) type Settings = Map<String, Value>;
 
 /// Files and folders, which are looked up next to the configuration file.
-pub(crate) const PATHS: [&str; 10] = [
+pub(crate) const PATHS: [&str; 11] = [
     "collection",
     "environment",
     "globals",
     "iteration-data",
     "working-dir",
     "report",
+    "html",
     "ssl-client-cert",
     "ssl-client-key",
     "ssl-client-cert-list",
@@ -28,8 +29,8 @@ pub(crate) const PATHS: [&str; 10] = [
 /// Written as `name: value` in the file and `name=value` on the command line.
 const VARIABLES: [&str; 2] = ["env-var", "global-var"];
 
-/// Two ways to say how many users there are. One replaces the other.
-const SIMPLE: [&str; 4] = ["users", "duration", "ramp-up", "ramp-down"];
+/// Two ways to say how much load there is. One replaces the other.
+const SIMPLE: [&str; 5] = ["users", "duration", "ramp-up", "ramp-down", "rate"];
 const STAGED: [&str; 1] = ["stage"];
 
 /// Not settings of a test, but of one call.
@@ -464,6 +465,21 @@ percentiles: [50, 99.9]
         let (args, _) = complete_with(simple, &["a.json", "--stage", "1s:2"]).unwrap();
         assert_eq!((args.stage.len(), args.duration), (1, None));
         assert!(complete_with("users: 3\nstage: 1m:2", &[]).is_err());
+    }
+
+    #[test]
+    fn a_rate_allows_more_users() {
+        let (args, _) = complete_with("rate: 90/m", &[]).unwrap();
+        assert_eq!(
+            (args.rate, args.users),
+            (Some(crate::load::values::Rate(1.5)), 100)
+        );
+        let (args, _) = complete_with("rate: 5", &["--users", "3"]).unwrap();
+        assert_eq!((args.rate.is_some(), args.users), (true, 3));
+        let (args, _) = complete_with("rate: 5", &["--stage", "1m:4"]).unwrap();
+        assert!(args.rate.is_none() && args.stage.len() == 1);
+        let (args, _) = complete_with("stage: 1m:4", &["--rate", "7/s"]).unwrap();
+        assert!(args.rate.is_some() && args.stage.is_empty());
     }
 
     #[test]

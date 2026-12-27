@@ -1,11 +1,12 @@
 //! The settings of a load test as they are filled in in the app. They are the
 //! same as those of a configuration file, and go to and from one.
 use super::{
+    Shape,
     config::{self, Settings, expanded, from_settings},
     limit, profile,
 };
 use restman_collection::{Collection, Item};
-use restman_engine::{LoadOptions, Profile, RunOptions, Variables, host, load_steps, parse_data};
+use restman_engine::{LoadOptions, RunOptions, Variables, host, load_steps, parse_data};
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
@@ -23,9 +24,12 @@ pub(crate) struct Form {
     pub(crate) collection: u64,
     /// Folders and requests by name; empty for all.
     pub(crate) folders: Vec<String>,
-    /// Stages instead of a number of users.
-    pub(crate) staged: bool,
+    pub(crate) amount: Amount,
     pub(crate) users: u32,
+    /// Iterations to start, such as `20/s`.
+    pub(crate) rate: String,
+    /// How many users there may be to keep the rate.
+    pub(crate) most_users: u32,
     pub(crate) duration: String,
     pub(crate) ramp_up: String,
     pub(crate) ramp_down: String,
@@ -54,15 +58,24 @@ pub(crate) struct Form {
     rows: Option<(PathBuf, Result<usize, String>)>,
 }
 
+/// What says how much load there is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Amount {
+    Users,
+    Stages,
+    Rate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StageRow {
     pub(crate) time: String,
     pub(crate) users: u32,
 }
 
-/// The test fails if `metric` is `above` or below `value`.
+/// The test fails if `metric` is `above` or below `value`, or also `ends` early.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LimitRow {
+    pub(crate) ends: bool,
     pub(crate) metric: String,
     /// None for all requests together.
     pub(crate) request: Option<String>,
@@ -73,7 +86,7 @@ pub(crate) struct LimitRow {
 /// What the settings come to.
 #[derive(Clone, Debug)]
 pub(crate) struct Checked {
-    pub(crate) profile: Profile,
+    pub(crate) shape: Shape,
     pub(crate) grace: Duration,
 }
 
@@ -101,6 +114,7 @@ impl LimitRow {
             _ => (true, "500ms"),
         };
         Self {
+            ends: false,
             metric: metric.into(),
             request: None,
             above,
@@ -108,9 +122,10 @@ impl LimitRow {
         }
     }
 
-    fn parse(text: &str) -> Result<Self, String> {
+    fn parse(text: &str, ends: bool) -> Result<Self, String> {
         let parts = limit::split(text)?;
         Ok(Self {
+            ends,
             metric: parts.metric.into(),
             request: parts.request.map(str::to_owned),
             above: parts.above,
@@ -132,8 +147,10 @@ impl Form {
         Self {
             collection,
             folders,
-            staged: false,
+            amount: Amount::Users,
             users: 10,
+            rate: "20/s".into(),
+            most_users: 100,
             duration: "30s".into(),
             ramp_up: "0s".into(),
             ramp_down: "0s".into(),
@@ -173,12 +190,17 @@ impl Form {
             [one] => drop(set("folder", json!(one))),
             several => drop(set("folder", json!(several))),
         }
-        if self.staged {
+        if self.amount == Amount::Stages {
             let stages = self.stages.iter();
             let stages = stages.map(|stage| json!({stage.time.trim(): stage.users}));
             set("stage", stages.collect());
         } else {
-            set("users", self.users.into());
+            if self.amount == Amount::Rate {
+                set("rate", self.rate.trim().into());
+                set("users", self.most_users.into());
+            } else {
+                set("users", self.users.into());
+            }
             for (name, time) in [
                 ("duration", &self.duration),
                 ("ramp-up", &self.ramp_up),
@@ -192,7 +214,7 @@ impl Form {
         }
         let iterations = self.iterations.trim();
         if !iterations.is_empty() {
-            let name = if self.per_user {
+            let name = if self.per_user && self.amount != Amount::Rate {
                 "iterations-per-user"
             } else {
                 "iteration-count"
@@ -212,16 +234,21 @@ impl Form {
                 set("data-order", "random".into());
             }
         }
-        if !self.limits.is_empty() {
-            let limits = self.limits.iter().map(LimitRow::text);
-            set("fail-if", limits.collect());
+        for (name, ends) in [("fail-if", false), ("abort-if", true)] {
+            let limits = self.limits.iter().filter(|limit| limit.ends == ends);
+            let limits: Vec<_> = limits.map(LimitRow::text).collect();
+            if !limits.is_empty() {
+                set(name, limits.into());
+            }
         }
         for (name, time, usual) in [
             ("delay-iteration", &self.pause, "0s"),
             ("grace", &self.grace, "10s"),
         ] {
             let time = time.trim();
-            if !time.is_empty() && time != usual {
+            // With a rate, it is not up to the users when to go on.
+            let ignored = name == "delay-iteration" && self.amount == Amount::Rate;
+            if !time.is_empty() && time != usual && !ignored {
                 set(name, time.into());
             }
         }
@@ -261,18 +288,22 @@ impl Form {
             };
             let on = || value.as_bool().unwrap_or(false);
             match name.as_str() {
-                "collection" | "environment" | "globals" | "report" | "progress" => {}
+                "collection" | "environment" | "globals" | "report" | "html" | "progress" => {}
                 "folder" => form.folders = list(value),
                 "users" => {
                     form.users = number()?
                         .try_into()
                         .map_err(|_| "there are too many users")?;
                 }
+                "rate" => {
+                    form.amount = Amount::Rate;
+                    form.rate = text()?;
+                }
                 "duration" => form.duration = text()?,
                 "ramp-up" => form.ramp_up = text()?,
                 "ramp-down" => form.ramp_down = text()?,
                 "stage" => {
-                    form.staged = true;
+                    form.amount = Amount::Stages;
                     let stages = list(value).into_iter().map(|stage| {
                         let (time, users) = stage.split_once(':')?;
                         let users = users.trim().parse().ok()?;
@@ -290,10 +321,11 @@ impl Form {
                 "keep" => form.keep_user = text()? == "user",
                 "iteration-data" => form.data = Some(text()?.into()),
                 "data-order" => form.random_data = text()? == "random",
-                "fail-if" => {
-                    let limits = list(value);
-                    let limits = limits.iter().map(|text| LimitRow::parse(text));
-                    form.limits = limits.collect::<Result<_, _>>()?;
+                "fail-if" | "abort-if" => {
+                    for text in list(value) {
+                        form.limits
+                            .push(LimitRow::parse(&text, name == "abort-if")?);
+                    }
                 }
                 "delay-iteration" => form.pause = text()?,
                 "grace" => form.grace = text()?,
@@ -303,6 +335,9 @@ impl Form {
                 "failure-details" => form.failure_details = on(),
                 _ => drop(form.other.insert(name.clone(), value.clone())),
             }
+        }
+        if form.amount == Amount::Rate && settings.contains_key("users") {
+            form.most_users = std::mem::replace(&mut form.users, 10);
         }
         if form.duration.is_empty() && form.iterations.is_empty() {
             form.duration = "30s".into();
@@ -337,7 +372,7 @@ impl Form {
         }
         let (args, _) = from_settings(&expanded(settings)?)?;
         Ok(Checked {
-            profile: profile(&args)?,
+            shape: profile(&args)?,
             grace: args.grace,
         })
     }
@@ -491,7 +526,7 @@ mod tests {
         });
         assert_eq!(Value::Object(form.settings()), expected);
         let checked = form.check().unwrap();
-        assert_eq!(checked.profile.users(), 10);
+        assert_eq!(checked.shape.users.users(), 10);
         assert_eq!(checked.grace, Duration::from_secs(10));
         // The app's own limit for requests is kept.
         assert_eq!(
@@ -523,7 +558,7 @@ mod tests {
             ),
             (
                 |form| {
-                    form.staged = true;
+                    form.amount = Amount::Stages;
                     form.stages = vec![StageRow::new("10s", 0)];
                 },
                 "the stages have no users",
@@ -554,6 +589,7 @@ data-order: random
 fail-if:
   - p99.9[One / A]>500ms
   - rate<20/s
+abort-if: failed>20%
 delay-iteration: 1s-5s
 grace: 3s
 delay-request: 20
@@ -564,7 +600,8 @@ http-version: \"2\"
         let (directory, path, opened) = settings(yaml);
         let mut form = Form::new(7, Vec::new(), 0);
         form.fill(&opened).unwrap();
-        assert!(form.staged && form.per_user && form.keep_user && form.random_data);
+        assert_eq!(form.amount, Amount::Stages);
+        assert!(form.per_user && form.keep_user && form.random_data);
         assert_eq!(
             form.stages,
             [StageRow::new("1m", 50), StageRow::new("30s", 0)]
@@ -591,6 +628,31 @@ http-version: \"2\"
         }
         assert_eq!(again.len(), opened.len());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_rate_comes_with_the_most_users_there_may_be() {
+        let mut form = Form::new(1, Vec::new(), 0);
+        for (yaml, most) in [("rate: 90/m", 100), ("rate: 90/m\nusers: 7", 7)] {
+            let (_directory, _, opened) = settings(yaml);
+            form.fill(&opened).unwrap();
+            assert_eq!(
+                (form.amount, form.most_users, form.users),
+                (Amount::Rate, most, 10)
+            );
+        }
+        // What does not go together with a rate is left out.
+        (form.per_user, form.iterations, form.pause) = (true, "50".into(), "1s".into());
+        form.failure_details = false;
+        let expected = json!({
+            "rate": "90/m", "users": 7, "duration": "30s", "iteration-count": 50
+        });
+        assert_eq!(Value::Object(form.settings()), expected);
+        let shape = form.check().unwrap().shape;
+        assert_eq!(shape.highest_rate(), Some(1.5));
+        assert_eq!(shape.users.users(), 7);
+        form.rate = "90x".into();
+        assert!(form.check().unwrap_err().contains("expected a rate"));
     }
 
     #[test]

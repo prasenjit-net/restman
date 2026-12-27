@@ -43,7 +43,9 @@ tests.
   is failed already. The reasons are listed with their counts.
 
 **The whole test** passes if no request failed. Limits replace that rule, since a
-few failures under load are often acceptable: `--fail-if "failed>1%"`.
+few failures under load are often acceptable: `--fail-if "failed>1%"`. Limits of
+`--abort-if` have to be kept as well, but do not lift the rule: they only say
+when to give up.
 
 ### What is measured
 
@@ -105,13 +107,14 @@ Shared with `restman run`, with the same names: collection, `-e`, `-g`,
 | Option | Default | Meaning |
 | --- | --- | --- |
 | **Load** | | |
-| `-u, --users N` | 10 | Users at once, 1 to 10,000 |
+| `-u, --users N` | 10 | Users at once, 1 to 10,000; with `--rate` the most there may be, 100 by default |
 | `--duration TIME` | 30s | The whole test, ramps included: `45s`, `5m`, `1h30m` |
 | `-n, --iteration-count N` | | Total for all users together |
 | `--iterations-per-user N` | | Each user stops after this many |
 | `--ramp-up TIME` | 0s | Time until all users have started |
 | `--ramp-down TIME` | 0s | Time in which users leave at the end |
 | `--stage TIME:USERS` | | Repeatable, such as `--stage 1m:50 --stage 5m:50 --stage 30s:0`; replaces users, duration and ramps |
+| `--rate RATE` | | Iterations to start, such as `200/s` or `90/m`; the ramps then change the rate. Not with stages, `--iterations-per-user` or `--delay-iteration` |
 | `--delay-iteration TIME` | 0s | Pause of a user between iterations; `1s-5s` picks a random one |
 | `--grace TIME` | 10s | Time for requests under way at the end |
 | **State** | | |
@@ -121,7 +124,9 @@ Shared with `restman run`, with the same names: collection, `-e`, `-g`,
 | `--no-connection-reuse` | off | A new connection for each request |
 | **Result** | | |
 | `--fail-if LIMIT` | | Repeatable; see below |
+| `--abort-if LIMIT` | | Repeatable; the same, and ends the test early |
 | `--report FILE` | | Write the result as JSON |
+| `--html FILE` | | Write the result as a web page |
 | `--percentiles LIST` | 50,90,95,99 | Which ones to report |
 | `--failure-details` | off | Put bodies of failed responses in the report |
 | `--progress auto\|lines\|json\|none` | auto | How to report while running |
@@ -179,6 +184,25 @@ report: result.json
 - A misspelled metric or an unknown request stops the command before anything is
   sent.
 - A response time limit is broken if there was no response at all.
+- `--abort-if` is checked every second, over the whole test so far. Once a limit
+  was broken five times in a row, the test ends like after Ctrl-C, but has
+  failed. The first requests may be slow without ending it.
+
+### A fixed rate
+
+With a fixed number of users, a slow server also slows down the users, which
+hides part of the problem. `--rate` starts iterations on time instead, whether
+earlier ones are done or not.
+
+- Users wait for their turn. A new iteration goes to one who has nothing to do,
+  so only as many are busy as the rate needs.
+- If all are busy, iterations start late. They are counted, with the longest
+  delay, and lead to a warning: *The rate was not kept with at most 100 users:
+  310 of 6,000 iterations started late, by 1.2 s at most.* Response times stay
+  what they are, HTTP only, and do not include the delay.
+- Iterations that could not start before the end are reported as missing.
+- The rate counts iterations, not requests: a collection of five requests at
+  `20/s` sends 100 requests a second.
 
 ### Exit codes and stopping
 
@@ -234,6 +258,10 @@ app refuses versions it does not know.
   never, because they may hold credentials.
 
 It is written to a temporary file and renamed, so a report is complete or absent.
+
+`--html`, and *Export HTML…* in the app, make a page of the same content to send
+to others. It is a single file without scripts or anything from elsewhere, in the
+app's colors, light or dark as the reader prefers.
 
 ## The app and the command
 
@@ -306,7 +334,11 @@ a collection or folder.
   minutes?"
 - **Report:** verdict, tiles, limits, warnings, both charts, a sortable table of
   requests, and sections for tests, failures and status codes. *Run again*,
-  *Export JSON…*, *Delete*.
+  *Export HTML…*, *Export JSON…*, *Delete*.
+- **Compare** puts an earlier report next to the one shown, at first the one
+  before it of the same collection: what the key numbers were, how much each
+  request changed, the earlier p95 in the chart, and settings that differ.
+  Changes of 5% and more are colored; smaller ones happen by chance.
 - **Look:** the tab is made from what the app has already: its colors, type,
   spacing, row heights, section headings and buttons, in light and dark. Nothing
   is only shown by color, numbers line up in columns, and charts have axes, units
@@ -371,6 +403,8 @@ would add script time to them, so requests are sent and timed elsewhere.
 | `src/load/control.rs` | What the app and the command tell each other |
 | `src/load/limit.rs` | Limits |
 | `src/load/report.rs` | The report, written by the command and read by the app |
+| `src/load/summary.rs`, `compare.rs`, `figures.rs` | Key numbers, changes and chart arithmetic, for the app and the page |
+| `src/load/html.rs`, `page.css` | The report as a web page |
 | `src/load/process.rs` | The app's side: start, follow, stop |
 | `src/ui/load.rs` | The Load tab; charts are painted directly |
 
@@ -453,13 +487,20 @@ in light and dark; the process tests run on all three systems.
 **Done when** three tests can run at once and be stopped separately, the window
 stays responsive meanwhile, and no process is left after the app is killed.
 
-### 4. More control
+### 4. More control — done
 
-- `--rate 200/s`: start iterations at a fixed rate, however slow the server is.
-  With a fixed number of users, a slow server also slows down the users, which
-  hides part of the problem.
-- `--abort-if LIMIT`: end a hopeless test early.
-- Comparing two reports in the app; an HTML report.
+- `--rate`: a fixed rate, however slow the server is.
+- `--abort-if`: end a hopeless test early.
+- Comparing two reports in the app, and the report as a web page.
+
+**Tests:** the rate is kept with enough users, and missing iterations are
+reported with too few; a hopeless test ends after seconds; nothing in a report
+can run code in the page; window tests for the form and the comparison.
+
+Measured with 1,000 iterations a second for 8 s and a server that takes 40 ms:
+all 8,000 arrived on time, about 1,000 in each second, with p50 40 ms and p95
+41 ms. k6 found 40 ms for both. With only 20 users, 488 a second arrived, and
+the report warned about it.
 
 ## Risks
 

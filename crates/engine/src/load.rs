@@ -40,7 +40,8 @@ pub struct Stage {
     pub users: usize,
 }
 
-/// How many users there are at which time.
+/// How many users there are at which time, or how many iterations start in a
+/// second.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     /// Joined by straight lines. The last one lasts until the end.
@@ -52,11 +53,15 @@ impl Profile {
     /// Users arrive one after another, stay, and leave the same way. Without a
     /// duration, they stay until something else ends the test.
     pub fn ramps(users: usize, up: Duration, down: Duration, duration: Option<Duration>) -> Self {
-        let users = users as f64;
-        let mut points = vec![(Duration::ZERO, 0.0), (up, users)];
+        Self::rate(users as f64, up, down, duration)
+    }
+
+    /// The same for a number of iterations per second.
+    pub fn rate(level: f64, up: Duration, down: Duration, duration: Option<Duration>) -> Self {
+        let mut points = vec![(Duration::ZERO, 0.0), (up, level)];
         if let Some(duration) = duration {
-            points.push((duration.saturating_sub(down).max(up), users));
-            points.push((duration, if down.is_zero() { users } else { 0.0 }));
+            points.push((duration.saturating_sub(down).max(up), level));
+            points.push((duration, if down.is_zero() { level } else { 0.0 }));
         }
         Self {
             points,
@@ -117,6 +122,52 @@ impl Profile {
         let &(last, users) = self.points.last()?;
         (self.end.is_none() && users > user).then(|| last.max(now))
     }
+
+    /// When an iteration, counted from 0, has to start. None if the test is
+    /// over by then.
+    fn due(&self, iteration: usize) -> Option<Duration> {
+        let mut left = iteration as f64;
+        for pair in self.points.windows(2) {
+            let ((start, before), (end, after)) = (pair[0], pair[1]);
+            let length = (end - start).as_secs_f64();
+            let within = (before + after) / 2.0 * length;
+            if left < within {
+                // Solved for the time, in the form that also works for a
+                // steady rate.
+                let slope = (after - before) / length;
+                let root = (before * before + 2.0 * slope * left).max(0.0).sqrt();
+                let time = if left > 0.0 {
+                    2.0 * left / (before + root)
+                } else {
+                    0.0
+                };
+                return Some(start + Duration::from_secs_f64(time.min(length)));
+            }
+            left -= within;
+        }
+        let &(last, rate) = self.points.last()?;
+        let goes_on = self.end.is_none() && rate > 0.0;
+        goes_on.then(|| last + Duration::from_secs_f64(left / rate))
+    }
+
+    /// How many iterations have to start before this time.
+    fn planned(&self, until: Duration) -> u64 {
+        let mut sum = 0.0;
+        for pair in self.points.windows(2) {
+            let ((start, before), (end, after)) = (pair[0], pair[1]);
+            let length = (end - start).as_secs_f64();
+            let part = until.saturating_sub(start).as_secs_f64().min(length);
+            if part > 0.0 {
+                let level = before + (after - before) * part / length;
+                sum += (before + level) / 2.0 * part;
+            }
+        }
+        if let (None, Some(&(last, rate))) = (self.end, self.points.last()) {
+            sum += rate * until.saturating_sub(last).as_secs_f64();
+        }
+        // Without what is only there because computers round.
+        (sum - 1e-6).ceil().max(0.0) as u64
+    }
 }
 
 /// What users keep when they start over.
@@ -135,6 +186,10 @@ pub struct LoadOptions {
     /// effect. Data rows are handed out in turn and reused when used up.
     pub run: RunOptions,
     pub profile: Profile,
+    /// Start this many iterations a second, however slow the server is. Users
+    /// then only do what is due, and `iterations_per_user` and `pause` have no
+    /// effect.
+    pub rate: Option<Profile>,
     /// For all users together.
     pub iterations: Option<usize>,
     pub iterations_per_user: Option<usize>,
@@ -160,6 +215,7 @@ impl Default for LoadOptions {
         Self {
             run: RunOptions::default(),
             profile: Profile::ramps(1, Duration::ZERO, Duration::ZERO, None),
+            rate: None,
             iterations: Some(1),
             iterations_per_user: None,
             pause: Duration::ZERO..=Duration::ZERO,
@@ -239,11 +295,29 @@ pub struct LoadResult {
     pub total: RequestStats,
     pub by_scripts: RequestStats,
     pub timeline: Vec<Point>,
+    /// How well a fixed rate was kept.
+    pub pace: Option<Pace>,
     /// The share of their time that users waited for scripts of others.
     pub waited: f64,
     /// What this computer ran out of.
     pub limit: Option<&'static str>,
 }
+
+/// How a fixed rate of iterations worked out.
+#[derive(Clone, Debug, Default)]
+pub struct Pace {
+    /// How many iterations were due before the end.
+    pub planned: u64,
+    pub started: u64,
+    /// How many of those were more than [`LATE`] behind their time, because no
+    /// user was free.
+    pub late: u64,
+    /// By how much, for all that started.
+    pub delays: Times,
+}
+
+/// What nobody notices. Timers are not exact either.
+pub const LATE: Duration = Duration::from_millis(50);
 
 /// What all users have in common.
 struct Common<'a> {
@@ -488,7 +562,7 @@ impl User<'_> {
         let options = common.options;
         let mut present = None;
         // Most users of a long ramp wait here, without needing any memory.
-        if !self.wait(common, &mut present).await {
+        if options.rate.is_none() && !self.wait(common, &mut present).await {
             return Ok(());
         }
         let run_options = RunOptions {
@@ -518,15 +592,27 @@ impl User<'_> {
             script_times: ScriptTimes::default(),
             report: &mut report,
         };
-        for own in 0..options.iterations_per_user.unwrap_or(usize::MAX) {
-            if own > 0 && !run.pause(random(&options.pause)).await
-                || !self.wait(common, &mut present).await
+        let own_limit = options
+            .iterations_per_user
+            .filter(|_| options.rate.is_none());
+        for own in 0..own_limit.unwrap_or(usize::MAX) {
+            if options.rate.is_none()
+                && (own > 0 && !run.pause(random(&options.pause)).await
+                    || !self.wait(common, &mut present).await)
             {
                 break;
             }
             let number = common.iterations.fetch_add(1, Ordering::Relaxed);
             if options.iterations.is_some_and(|limit| number >= limit) {
                 break;
+            }
+            if let Some(rate) = &options.rate {
+                // Who has nothing to do does not count as a user.
+                drop(present.take());
+                if !self.wait_turn(common, rate, number).await {
+                    break;
+                }
+                present = Some(Present::new(&common.users));
             }
             if own > 0 && options.keep == Keep::Iteration {
                 run.variables.clone_from(&common.variables);
@@ -574,6 +660,29 @@ impl User<'_> {
     }
 }
 
+impl User<'_> {
+    /// Until an iteration is due. False if it will not take place.
+    async fn wait_turn(&self, common: &Common<'_>, rate: &Profile, number: usize) -> bool {
+        let Some(due) = rate.due(number) else {
+            return false;
+        };
+        if due > self.begun.elapsed() {
+            tokio::select! {
+                () = tokio::time::sleep_until((self.begun + due).into()) => {}
+                () = common.stop.wait() => {}
+            }
+        }
+        if common.stop.is_set() {
+            return false;
+        }
+        let delay = self.begun.elapsed().saturating_sub(due);
+        let mut stats = self.stats.lock();
+        stats.delays.record(delay);
+        stats.late += u64::from(delay > LATE);
+        true
+    }
+}
+
 fn random(range: &RangeInclusive<Duration>) -> Duration {
     let (from, to) = (*range.start(), *range.end());
     from + to.saturating_sub(from).mul_f64(fastrand::f64())
@@ -591,6 +700,7 @@ fn collect(
 ) {
     let mut timeline = Timeline::default();
     let mut waited = Duration::ZERO;
+    let mut pace = Pace::default();
     let mut stopped_at = None;
     let end = common.options.profile.duration();
     let mut next = TICK;
@@ -630,6 +740,8 @@ fn collect(
             result.iterations += stats.iterations;
             result.limit = stats.limit.or(result.limit);
             waited += stats.waited;
+            pace.late += stats.late;
+            pace.delays.merge(&stats.delays);
             for (index, request) in stats.requests.iter().enumerate() {
                 match result.requests.get_mut(index) {
                     Some(all) => {
@@ -653,6 +765,17 @@ fn collect(
         });
     }
     result.duration = stopped_at.unwrap_or_else(|| begun.elapsed());
+    result.pace = common.options.rate.as_ref().map(|rate| {
+        let most = common
+            .options
+            .iterations
+            .map_or(u64::MAX, |most| most as u64);
+        Pace {
+            planned: rate.planned(result.duration).min(most),
+            started: pace.delays.count(),
+            ..pace
+        }
+    });
     let present: f64 = timeline
         .points
         .iter()
@@ -678,7 +801,11 @@ struct Timeline {
 impl Timeline {
     fn add(&mut self, now: Duration, users: usize, interval: &RequestStats) {
         self.every = self.every.max(1);
-        if self.ticks == 0 || self.ticks >= self.every {
+        // The end of a test may be only a few milliseconds long. As a point of
+        // its own, it would say nothing.
+        let last = self.points.last();
+        let short = last.is_some_and(|last| now - last.at < TICK / 2);
+        if !short && (self.ticks == 0 || self.ticks >= self.every) {
             if self.points.len() >= POINTS {
                 self.halve();
             }
@@ -689,12 +816,12 @@ impl Timeline {
                 ..Point::default()
             });
         }
-        self.ticks += 1;
+        self.ticks += usize::from(!short);
         self.times.merge(&interval.times);
         let point = self.points.last_mut().expect("just added");
         point.length += now - point.at;
         point.at = now;
-        point.users = users;
+        point.users = if short { point.users.max(users) } else { users };
         point.count += interval.count;
         point.failed += interval.failed;
         point.median = self.times.percentile(50.0);
@@ -776,6 +903,55 @@ mod tests {
         // Gone for a while, and then back.
         assert_eq!(profile.wanted(4, seconds(15.0)), Some(seconds(20.0)));
         assert_eq!(profile.wanted(4, seconds(30.0)), None);
+    }
+
+    #[test]
+    fn iterations_are_due_at_a_rate() {
+        let steady = Profile::rate(4.0, Duration::ZERO, Duration::ZERO, Some(seconds(2.0)));
+        let due = |profile: &Profile, number| profile.due(number).map(|at| at.as_secs_f64());
+        assert_eq!(due(&steady, 0), Some(0.0));
+        assert_eq!(due(&steady, 5), Some(1.25));
+        assert_eq!((due(&steady, 7), due(&steady, 8)), (Some(1.75), None));
+        assert_eq!(steady.planned(seconds(1.0)), 4);
+        assert_eq!(steady.planned(seconds(9.0)), 8);
+
+        // Up to 10 a second within 10 seconds are 50 iterations, then 100 more,
+        // and 50 while it slows down.
+        let ramps = Profile::rate(10.0, seconds(10.0), seconds(10.0), Some(seconds(30.0)));
+        assert_eq!(ramps.planned(seconds(30.0)), 200);
+        let half = due(&ramps, 50).unwrap();
+        assert!((half - 10.0).abs() < 1e-6, "{half}");
+        let times: Vec<_> = (0..200)
+            .map(|number| due(&ramps, number).unwrap())
+            .collect();
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!((times[12] - 24.0_f64.sqrt()).abs() < 1e-6, "{}", times[12]);
+        assert_eq!(due(&ramps, 200), None);
+
+        let endless = Profile::rate(2.0, Duration::ZERO, Duration::ZERO, None);
+        assert_eq!(due(&endless, 100), Some(50.0));
+        assert_eq!(endless.planned(seconds(3.0)), 6);
+        assert_eq!(
+            due(&Profile::rate(0.0, Duration::ZERO, Duration::ZERO, None), 1),
+            None
+        );
+    }
+
+    #[test]
+    fn the_last_milliseconds_belong_to_the_point_before() {
+        let mut timeline = Timeline::default();
+        for (at, users) in [(1.0, 4), (2.0, 4), (2.006, 1)] {
+            let interval = RequestStats {
+                count: 10,
+                ..RequestStats::default()
+            };
+            timeline.add(seconds(at), users, &interval);
+        }
+        let points = timeline.points.iter();
+        let points: Vec<_> = points
+            .map(|point| (point.at, point.users, point.count))
+            .collect();
+        assert_eq!(points, [(seconds(1.0), 4, 10), (seconds(2.006), 4, 20)]);
     }
 
     #[test]

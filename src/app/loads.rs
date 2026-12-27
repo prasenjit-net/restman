@@ -9,6 +9,8 @@ use crate::{
         config::{self, Settings},
         control::Job,
         form::{Form, choices},
+        html,
+        report::Report,
         sessions::Session,
     },
     model::Place,
@@ -38,6 +40,10 @@ pub(crate) enum LoadCommand {
     Delete(u64),
     /// Save a report elsewhere.
     Export(u64),
+    /// Save a report as a web page.
+    ExportPage(u64),
+    /// Show what changed since an earlier test, or no longer.
+    Compare(u64),
     OpenReport,
     ChooseData,
     OpenSettings,
@@ -47,12 +53,14 @@ pub(crate) enum LoadCommand {
 }
 
 /// What the user is asked to agree to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Intent {
     pub(crate) hosts: Vec<String>,
     /// Some addresses are only known once scripts have run.
     pub(crate) unknown: bool,
     pub(crate) users: usize,
+    /// Iterations started per second, if that is fixed.
+    pub(crate) rate: Option<f64>,
     /// How long, if that is known.
     pub(crate) time: Option<std::time::Duration>,
 }
@@ -89,7 +97,18 @@ impl RestmanApp {
                 self.dialog = None;
                 self.error = self.loads.delete(id).err();
             }
-            LoadCommand::Export(id) => self.export_load(id),
+            LoadCommand::Export(id) => {
+                self.export_load(id, "json", |report| {
+                    serde_json::to_string_pretty(report).map_err(|error| error.to_string())
+                });
+            }
+            LoadCommand::ExportPage(id) => {
+                self.export_load(id, "html", |report| Ok(html::page(report)));
+            }
+            LoadCommand::Compare(id) => {
+                self.loads.show(Some(id));
+                self.loads.compare();
+            }
             LoadCommand::OpenReport => {
                 let dialog = rfd::FileDialog::new().add_filter("Load test report", &["json"]);
                 if let Some(path) = dialog.pick_file() {
@@ -178,8 +197,9 @@ impl RestmanApp {
             self.dialog = Some(Dialog::StartLoad(Intent {
                 unknown: new.iter().any(|host| host == UNKNOWN),
                 hosts: new.into_iter().filter(|host| host != UNKNOWN).collect(),
-                users: checked.profile.users(),
-                time: checked.profile.duration(),
+                users: checked.shape.users.users(),
+                rate: checked.shape.highest_rate(),
+                time: checked.shape.users.duration(),
             }));
             return Ok(());
         }
@@ -317,14 +337,19 @@ impl RestmanApp {
         ))
     }
 
-    fn export_load(&mut self, id: u64) {
+    fn export_load(
+        &mut self,
+        id: u64,
+        kind: &str,
+        write: impl FnOnce(&Report) -> Result<String, String>,
+    ) {
         let Some(session) = self.loads.session(id) else {
             return;
         };
-        let name = format!("{} load test.json", file_name(session));
-        let text = serde_json::to_string_pretty(&session.report);
+        let name = format!("{} load test.{kind}", file_name(session));
+        let text = write(&session.report);
         if let Some(path) = rfd::FileDialog::new().set_file_name(name).save_file() {
-            let saved = text.map_err(|error| error.to_string()).and_then(|text| {
+            let saved = text.and_then(|text| {
                 restman_store::save_text(&path, &text).map_err(|error| error.to_string())
             });
             self.error = saved.err();

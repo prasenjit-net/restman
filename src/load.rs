@@ -1,12 +1,16 @@
 //! `restman load`: a load test, from the terminal or on behalf of the app.
+pub(crate) mod compare;
 pub(crate) mod config;
 pub(crate) mod console;
 pub(crate) mod control;
+pub(crate) mod figures;
 pub(crate) mod form;
+pub(crate) mod html;
 pub(crate) mod limit;
 pub(crate) mod process;
 pub(crate) mod report;
 pub(crate) mod sessions;
+pub(crate) mod summary;
 pub(crate) mod values;
 
 pub(crate) use limit::Limit;
@@ -18,7 +22,7 @@ use crate::{
 use config::Settings;
 use console::Console;
 use control::{Job, Message};
-use report::{Report, Request, VERSION};
+use report::{Limited, Progress, Report, Request, VERSION};
 use restman_collection::{Collection, Document, Environment};
 use restman_engine::{
     ClientOptions, Event, Keep, LoadError, LoadOptions, LoadResult, Profile, RunOptions, Stop,
@@ -28,11 +32,14 @@ use std::{
     cell::RefCell, collections::BTreeSet, env, path::Path, process::ExitCode, thread,
     time::Duration,
 };
+use values::Rate;
 
 /// For as long as nothing else ends the test.
 const DEFAULT_DURATION: Duration = Duration::from_secs(30);
 /// Waiting for scripts longer than this share of the time is worth a warning.
 const WAITED: f64 = 0.1;
+/// After so many seconds beyond a limit there is no point in going on.
+pub(crate) const HOPELESS: u32 = 5;
 
 pub(crate) fn run(args: LoadArgs) -> ExitCode {
     ExitCode::from(status(args))
@@ -80,7 +87,7 @@ fn execute(controlled: bool) -> Result<bool, String> {
     };
     let args = &test.args;
     let mut report = test.plan()?;
-    if let Some(path) = &args.report {
+    for path in args.report.iter().chain(&args.html) {
         let directory = path.parent().unwrap_or(Path::new(""));
         if path.is_dir() || !directory.as_os_str().is_empty() && !directory.is_dir() {
             return Err(format!("cannot write {}", path.display()));
@@ -100,6 +107,7 @@ fn execute(controlled: bool) -> Result<bool, String> {
 
     console.borrow_mut().start(&report);
     let mut problems = Problems::default();
+    let mut watch = Watch::new(&args.abort_if);
     let result = load(
         &test.collection,
         &test.variables,
@@ -108,6 +116,9 @@ fn execute(controlled: bool) -> Result<bool, String> {
         |event| problems.event(&event),
         |progress| {
             let progress = report.progress(progress);
+            if !stop.is_set() && watch.is_over(&progress) {
+                stop.set();
+            }
             console.borrow_mut().progress(progress);
         },
     );
@@ -116,7 +127,9 @@ fn execute(controlled: bool) -> Result<bool, String> {
         error => error.to_string(),
     })?;
     report.finish(&result);
-    judge(&mut report, &args.fail_if, &result);
+    report.aborted = watch.broken;
+    report.stopped &= report.aborted.is_none();
+    judge(&mut report, &args.fail_if, &args.abort_if, &result);
     if let Some(path) = &args.report {
         let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())? + "\n";
         let saved = if controlled {
@@ -127,8 +140,44 @@ fn execute(controlled: bool) -> Result<bool, String> {
         };
         saved.map_err(|error| error.to_string())?;
     }
+    if let Some(path) = &args.html {
+        let page = html::page(&report);
+        restman_store::save_text(path, &page).map_err(|error| error.to_string())?;
+    }
     console.borrow_mut().finish(&report);
     Ok(report.passed)
+}
+
+/// Looks for a reason to end the test early.
+struct Watch<'a> {
+    limits: &'a [Limit],
+    /// How often in a row each of them was broken.
+    times: Vec<u32>,
+    /// The one that was broken for too long.
+    broken: Option<String>,
+}
+
+impl<'a> Watch<'a> {
+    fn new(limits: &'a [Limit]) -> Self {
+        Self {
+            limits,
+            times: vec![0; limits.len()],
+            broken: None,
+        }
+    }
+
+    /// Called every second.
+    fn is_over(&mut self, now: &Progress) -> bool {
+        for (limit, times) in self.limits.iter().zip(&mut self.times) {
+            let broken = limit.has_begun(&now.total, &now.requests)
+                && limit.check(&now.total, &now.requests).broken;
+            *times = if broken { *times + 1 } else { 0 };
+            if *times >= HOPELESS && self.broken.is_none() {
+                self.broken = Some(limit.to_string());
+            }
+        }
+        self.broken.is_some()
+    }
 }
 
 /// What went wrong during the setup.
@@ -207,10 +256,12 @@ impl Test {
             client,
             ..runner::run_options(&args.source)?
         };
+        let profile = profile(&args)?;
         Ok(Self {
             options: LoadOptions {
                 run,
-                profile: profile(&args)?,
+                profile: profile.users,
+                rate: profile.rate,
                 iterations: args.iteration_count,
                 iterations_per_user: args.iterations_per_user,
                 pause: args.delay_iteration.0.clone(),
@@ -264,15 +315,15 @@ impl Test {
             requests: requests.collect(),
             ..Report::default()
         };
-        let limits = &self.args.fail_if;
-        for limit in limits {
+        let limits = self.args.fail_if.iter().chain(&self.args.abort_if);
+        for limit in limits.clone() {
             if let Some(name) = limit.unknown_request(&report.requests) {
                 return Err(format!(
                     "the limit {limit} is for \"{name}\", which is not part of the test"
                 ));
             }
         }
-        let limited = limits.iter().filter_map(Limit::percentile);
+        let limited = limits.filter_map(Limit::percentile);
         report.measure(self.args.percentiles.iter().copied().chain(limited));
         Ok(report)
     }
@@ -303,13 +354,29 @@ fn overrule(client: &mut ClientOptions, given: ClientOptions, settings: &Setting
     }
 }
 
-pub(crate) fn profile(args: &LoadArgs) -> Result<Profile, String> {
+/// How much load there is when.
+#[derive(Clone, Debug)]
+pub(crate) struct Shape {
+    pub(crate) users: Profile,
+    /// Iterations per second, if they do not depend on the users.
+    pub(crate) rate: Option<Profile>,
+}
+
+impl Shape {
+    /// The most iterations per second.
+    pub(crate) fn highest_rate(&self) -> Option<f64> {
+        let points = self.rate.as_ref()?.points();
+        Some(points.iter().map(|(_, rate)| *rate).fold(0.0, f64::max))
+    }
+}
+
+pub(crate) fn profile(args: &LoadArgs) -> Result<Shape, String> {
     if !args.stage.is_empty() {
-        let profile = Profile::stages(&args.stage);
-        return match (profile.users(), profile.duration()) {
+        let users = Profile::stages(&args.stage);
+        return match (users.users(), users.duration()) {
             (0, _) => Err("the stages have no users".into()),
             (_, Some(Duration::ZERO)) => Err("the stages take no time".into()),
-            _ => Ok(profile),
+            _ => Ok(Shape { users, rate: None }),
         };
     }
     let limited = args.iteration_count.is_some() || args.iterations_per_user.is_some();
@@ -323,25 +390,65 @@ pub(crate) fn profile(args: &LoadArgs) -> Result<Profile, String> {
         return Err("the test takes no time".into());
     }
     let users = usize::try_from(args.users).unwrap_or(usize::MAX);
-    Ok(Profile::ramps(
-        users,
-        args.ramp_up,
-        args.ramp_down,
-        duration,
-    ))
+    let (up, down) = (args.ramp_up, args.ramp_down);
+    Ok(match args.rate {
+        // The users are there from the start, for when they are needed.
+        Some(Rate(rate)) => Shape {
+            users: Profile::ramps(users, Duration::ZERO, Duration::ZERO, duration),
+            rate: Some(Profile::rate(rate, up, down, duration)),
+        },
+        None => Shape {
+            users: Profile::ramps(users, up, down, duration),
+            rate: None,
+        },
+    })
 }
 
 /// Decide whether the test passed, and point out what may mislead.
-fn judge(report: &mut Report, limits: &[Limit], result: &LoadResult) {
-    report.limits = limits
-        .iter()
-        .map(|limit| limit.check(&report.total, &report.requests))
-        .collect();
-    let kept = !report.limits.iter().any(|limit| limit.broken);
+///
+/// Limits that end the test early say nothing about a few failures, so these
+/// are only accepted if there is another limit.
+fn judge(report: &mut Report, limits: &[Limit], early: &[Limit], result: &LoadResult) {
+    let mut checked: Vec<Limited> = Vec::new();
+    for limit in limits.iter().chain(early) {
+        let limit = limit.check(&report.total, &report.requests);
+        if !checked.contains(&limit) {
+            checked.push(limit);
+        }
+    }
+    report.limits = checked;
+    let kept = report.aborted.is_none() && !report.limits.iter().any(|limit| limit.broken);
     report.passed =
         report.total.count > 0 && kept && (!limits.is_empty() || report.total.failed == 0);
 
+    let users = console::count(report.users as u64, "user");
+    let busiest = report.timeline.iter().map(|moment| moment.users).max();
+    let used_up = busiest >= Some(report.users);
     let mut warn = |text: String| report.warnings.push(text);
+    if let Some(pace) = &report.pace
+        && let missed = pace.planned.saturating_sub(pace.started)
+        && (missed + pace.late) * 100 > pace.planned
+    {
+        let mut text = match used_up {
+            true => format!("The rate was not kept with at most {users}: "),
+            false => "This computer was too slow to keep the rate: ".into(),
+        };
+        let planned = console::count(pace.planned, "iteration");
+        if pace.late > 0 {
+            let (late, most) = (console::grouped(pace.late), console::time(pace.max));
+            text.push_str(&format!(
+                "{late} of {planned} started late, by {most} at most"
+            ));
+        }
+        if missed > 0 {
+            let missed = console::grouped(missed);
+            text.push_str(&match pace.late {
+                0 => format!("{missed} of {planned} did not start"),
+                _ => format!(", and {missed} not at all"),
+            });
+        }
+        warn(text + ".");
+    }
     if report.total.count == 0 {
         warn("No request was completed.".into());
     }

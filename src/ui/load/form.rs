@@ -3,13 +3,14 @@ use super::{Around, Icon, heading, remark};
 use crate::{
     app::{Command, GLOBALS, LoadCommand, environment_name},
     load::{
+        HOPELESS,
         console::count,
-        form::{Checked, Choice, Form, LimitRow, StageRow, Targets, choices},
-        values::{duration, duration_text, pause},
+        form::{Amount, Checked, Choice, Form, LimitRow, StageRow, Targets, choices},
+        values::{duration, duration_text, pause, rate},
     },
     ui::{
         chart::{self, Chart, Look, Series},
-        settings::row,
+        settings::{row, row_with},
         theme::{self, colors},
         widgets::{self, menu_item},
     },
@@ -137,13 +138,21 @@ fn summary(checked: &Checked, targets: &Targets) -> String {
     if targets.unknown {
         hosts.push("addresses set by scripts");
     }
-    let mut users = count(checked.profile.users() as u64, "user");
-    if let Some(time) = checked.profile.duration() {
-        users.push_str(&format!(" for {}", duration_text(time)));
+    let shape = &checked.shape;
+    let users = count(shape.users.users() as u64, "user");
+    let mut load = match shape.highest_rate() {
+        Some(rate) => format!("{} iterations per second", chart::amount(rate)),
+        None => users.clone(),
+    };
+    if let Some(time) = shape.users.duration() {
+        load.push_str(&format!(" for {}", duration_text(time)));
+    }
+    if shape.rate.is_some() {
+        load.push_str(&format!(", up to {users}"));
     }
     let requests = count(targets.requests.len() as u64, "request");
     let hosts = hosts.join(", ");
-    [hosts, users, format!("{requests} in each iteration")].join("  ·  ")
+    [hosts, load, format!("{requests} in each iteration")].join("  ·  ")
 }
 
 fn sentence(error: &str) -> String {
@@ -176,12 +185,16 @@ fn combo<R>(
 
 /// A short text that turns red while `valid` does not hold.
 fn text(ui: &mut Ui, label: &str, value: &mut String, hint: &str, valid: bool) {
+    sized_text(ui, label, value, hint, valid, 84.0);
+}
+
+fn sized_text(ui: &mut Ui, label: &str, value: &mut String, hint: &str, valid: bool, width: f32) {
     let color = if valid { colors().ink } else { colors().bad };
     let edit = TextEdit::singleline(value)
         .margin(vec2(10.0, 5.0))
         .align(Align2::LEFT_CENTER)
         .text_color(color)
-        .desired_width(64.0)
+        .desired_width(width)
         .hint_text(RichText::new(hint).color(colors().faint));
     theme::named(ui.add(edit), label);
 }
@@ -281,10 +294,14 @@ fn what(
 fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
     heading(ui, "Load", |_| {});
     row(ui, "Users", |ui| {
-        let kinds = [(false, "Fixed number"), (true, "In stages")];
-        widgets::segmented(ui, &mut form.staged, &kinds);
+        let kinds = [
+            (Amount::Users, "Fixed number"),
+            (Amount::Stages, "In stages"),
+            (Amount::Rate, "For a fixed rate"),
+        ];
+        widgets::segmented(ui, &mut form.amount, &kinds);
     });
-    if form.staged {
+    if form.amount == Amount::Stages {
         let mut remove = None;
         let last = form.stages.len();
         for (index, stage) in form.stages.iter_mut().enumerate() {
@@ -313,11 +330,24 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
             }
         });
     } else {
-        row(ui, "", |ui| {
-            let users = DragValue::new(&mut form.users).range(1..=10_000);
-            number(ui, "Number of users", users);
-            ui.weak("at once, each going through the requests again and again");
-        });
+        if form.amount == Amount::Rate {
+            row(ui, "Rate", |ui| {
+                let valid = form.rate.contains("${") || rate(&form.rate).is_ok();
+                text(ui, "Rate", &mut form.rate, "20/s", valid);
+                ui.weak("iterations to start, such as 20/s or 90/m, however slow the server is");
+            });
+            row(ui, "At most", |ui| {
+                let users = DragValue::new(&mut form.most_users).range(1..=10_000);
+                number(ui, "Most users", users);
+                ui.weak("users at once; if all are busy, iterations start late");
+            });
+        } else {
+            row(ui, "", |ui| {
+                let users = DragValue::new(&mut form.users).range(1..=10_000);
+                number(ui, "Number of users", users);
+                ui.weak("at once, each going through the requests again and again");
+            });
+        }
         row(ui, "Duration", |ui| {
             time(ui, "Duration", &mut form.duration, "none");
             ui.weak("such as 90s, 5m or 1h30m");
@@ -334,34 +364,46 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
         let number = form.iterations.trim();
         let valid = number.is_empty() || number.parse::<u64>().is_ok_and(|number| number > 0);
         text(ui, "Iterations", &mut form.iterations, "no limit", valid);
-        let kinds = [(false, "In total"), (true, "For each user")];
-        widgets::segmented(ui, &mut form.per_user, &kinds);
+        if form.amount == Amount::Rate {
+            ui.label("in total");
+        } else {
+            let kinds = [(false, "In total"), (true, "For each user")];
+            widgets::segmented(ui, &mut form.per_user, &kinds);
+        }
         ui.weak("The test ends at whichever limit comes first");
     });
     if let Some((checked, end)) =
-        checked.and_then(|checked| Some((checked, checked.profile.duration()?)))
+        checked.and_then(|checked| Some((checked, checked.shape.users.duration()?)))
     {
         ui.add_space(6.0);
-        let points = checked.profile.points();
+        let (name, profile) = match &checked.shape.rate {
+            Some(rate) => ("Iterations per second", rate),
+            None => ("Users", &checked.shape.users),
+        };
+        let points = profile.points();
         let times: Vec<_> = points.iter().map(|(at, _)| at.as_secs_f64()).collect();
-        let users = [Series {
-            name: "Users",
+        let load = [Series {
+            name,
             color: colors().accent,
             look: Look::Area,
             values: points.iter().map(|(_, users)| Some(*users)).collect(),
         }];
         let sketch = Chart {
-            name: "Users over time",
+            name: "Load over time",
             height: 104.0,
             times: &times,
             end: end.as_secs_f64(),
-            series: &users,
+            series: &load,
             label: |value, _| chart::amount(value),
             sides: (0.0, 0.0),
         };
         sketch.show(ui, &mut None, |ui, index| {
-            let users = count(points[index].1 as u64, "user");
-            ui.label(format!("{users} at {}", chart::clock(times[index])));
+            let value = points[index].1;
+            let value = match checked.shape.rate {
+                Some(_) => format!("{} iterations per second", chart::amount(value)),
+                None => count(value as u64, "user"),
+            };
+            ui.label(format!("{value} at {}", chart::clock(times[index])));
         });
     }
 }
@@ -371,19 +413,31 @@ fn limits(ui: &mut Ui, form: &mut Form, targets: Option<&Targets>) {
     let mut remove = None;
     for (index, limit) in form.limits.iter_mut().enumerate() {
         ui.push_id(index, |ui| {
-            row(ui, if index == 0 { "Fail if" } else { "or if" }, |ui| {
+            let mut does_end = limit.ends;
+            let kind = |ui: &mut Ui| {
+                let kinds = [(false, "Fail if"), (true, "Stop if")];
+                let (_, chosen) = kinds[usize::from(does_end)];
+                combo(ui, "What a limit does", chosen, 92.0, |ui| {
+                    for (ends, name) in kinds {
+                        ui.selectable_value(&mut does_end, ends, name);
+                    }
+                });
+            };
+            row_with(ui, kind, |ui| {
                 limited_value(ui, limit);
                 let sides = [(true, "above"), (false, "below")];
                 widgets::segmented(ui, &mut limit.above, &sides);
                 let valid = limit.text().parse::<crate::load::Limit>().is_ok();
                 let hint = LimitRow::new(&limit.metric).value;
-                text(ui, "Limit", &mut limit.value, &hint, valid);
+                // This row has the most to show.
+                sized_text(ui, "Limit", &mut limit.value, &hint, valid, 64.0);
                 ui.label("for");
                 limited_requests(ui, limit, targets);
                 if widgets::close_button(ui, "Remove limit").clicked() {
                     remove = Some(index);
                 }
             });
+            limit.ends = does_end;
         });
     }
     if let Some(index) = remove {
@@ -393,7 +447,11 @@ fn limits(ui: &mut Ui, form: &mut Form, targets: Option<&Targets>) {
         if ui.button("Add limit").clicked() {
             form.limits.push(LimitRow::default());
         }
-        if form.limits.is_empty() {
+        if form.limits.iter().any(|limit| limit.ends) {
+            ui.weak(format!(
+                "\u{201c}Stop if\u{201d} also ends the test, once it was true for {HOPELESS} seconds"
+            ));
+        } else if form.limits.is_empty() {
             ui.weak("Without limits, the test fails if any request fails");
         }
     });
@@ -410,6 +468,7 @@ fn limited_value(ui: &mut Ui, limit: &mut LimitRow) {
             if ui.selectable_label(on, name).clicked() && !on {
                 let request = limit.request.take();
                 *limit = LimitRow {
+                    ends: limit.ends,
                     request,
                     ..LimitRow::new(metric)
                 };
@@ -529,11 +588,13 @@ fn advanced(ui: &mut Ui, form: &mut Form) {
     if !form.advanced {
         return;
     }
-    row(ui, "Pause of a user", |ui| {
-        let valid = form.pause.contains("${") || pause(&form.pause).is_ok();
-        text(ui, "Pause", &mut form.pause, "0s", valid);
-        ui.weak("between iterations; 1s-5s picks a random one each time");
-    });
+    if form.amount != Amount::Rate {
+        row(ui, "Pause of a user", |ui| {
+            let valid = form.pause.contains("${") || pause(&form.pause).is_ok();
+            text(ui, "Pause", &mut form.pause, "0s", valid);
+            ui.weak("between iterations; 1s-5s picks a random one each time");
+        });
+    }
     row(ui, "Between requests", |ui| {
         let delay = DragValue::new(&mut form.delay_request)
             .range(0..=600_000)

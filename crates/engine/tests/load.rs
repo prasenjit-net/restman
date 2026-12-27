@@ -427,3 +427,46 @@ fn busy_scripts_do_not_make_responses_look_slow() {
     assert!(result.total.scripts >= millis(40) * result.total.count as u32);
     assert!(result.waited > 0.1, "{}", result.waited);
 }
+
+#[test]
+fn a_fixed_rate_does_not_depend_on_the_server() {
+    let server = slow();
+    let at_rate = |per_second, users| LoadOptions {
+        rate: Some(Profile::rate(
+            per_second,
+            Duration::ZERO,
+            Duration::ZERO,
+            Some(millis(1000)),
+        )),
+        ..users_for(users, millis(1000))
+    };
+    let items = json!([{"name": "a", "request": server.url()}]);
+    let result = test(items, &at_rate(40.0, 30));
+    let pace = result.pace.unwrap();
+    assert_eq!(pace.planned, 40);
+    // A busy computer may be too late for the last ones.
+    assert!((36..=40).contains(&pace.started), "{}", pace.started);
+    assert_eq!(result.iterations, pace.started);
+    // 50 ms of work 40 times a second keep about two busy.
+    let busy = result.timeline.iter().map(|point| point.users).max();
+    assert!(busy < Some(20), "{busy:?}");
+
+    // Two users cannot keep up, which is not blamed on the responses.
+    let items = json!([{"name": "a", "request": format!("{}/300", server.url())}]);
+    let result = test(items, &at_rate(20.0, 2));
+    let pace = result.pace.unwrap();
+    assert_eq!(pace.planned, 20);
+    assert!((2..=8).contains(&pace.started), "{}", pace.started);
+    assert!(pace.late > 0 && pace.late < pace.started, "{}", pace.late);
+    assert!(pace.delays.max() > millis(200), "{:?}", pace.delays.max());
+    assert_eq!(result.total.count, pace.started);
+
+    // The number of iterations may end it first.
+    let options = LoadOptions {
+        iterations: Some(5),
+        ..at_rate(50.0, 10)
+    };
+    let items = json!([{"name": "a", "request": server.url()}]);
+    let pace = test(items, &options).pace.unwrap();
+    assert_eq!((pace.planned, pace.started), (5, 5));
+}

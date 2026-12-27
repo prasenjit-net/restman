@@ -1,7 +1,7 @@
 //! Command-line arguments. Option names follow Newman where it has them.
 use crate::load::{
     Limit,
-    values::{Pause, duration, pause, percent, stage},
+    values::{Pause, Rate, duration, pause, percent, rate, stage},
 };
 use clap::{Args, Parser, Subcommand};
 use restman_engine::Stage;
@@ -151,8 +151,10 @@ pub(crate) struct LoadArgs {
     #[arg(short, long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Users at once
+    /// Users at once; with a rate, the most there may be [default with --rate:
+    /// 100]
     #[arg(short, long, value_name = "N", default_value_t = 10, help_heading = LOAD,
+          default_value_if("rate", clap::builder::ArgPredicate::IsPresent, "100"),
           value_parser = clap::value_parser!(u32).range(1..=10_000))]
     pub(crate) users: u32,
     /// How long the test takes, ramps included, such as 45s or 1h30m [default:
@@ -177,6 +179,11 @@ pub(crate) struct LoadArgs {
     #[arg(long, value_name = "TIME:USERS", value_parser = stage, help_heading = LOAD,
           conflicts_with_all = ["users", "duration", "ramp_up", "ramp_down"])]
     pub(crate) stage: Vec<Stage>,
+    /// Start this many iterations a second, such as 200/s or 90/m, however slow
+    /// the server is; ramps then change the rate
+    #[arg(long, value_name = "RATE", value_parser = rate, help_heading = LOAD,
+          conflicts_with_all = ["stage", "iterations_per_user", "delay_iteration"])]
+    pub(crate) rate: Option<Rate>,
     /// Pause of a user between iterations; 1s-5s picks a random one each time
     #[arg(long, value_name = "TIME", value_parser = pause, default_value = "0s", help_heading = LOAD)]
     pub(crate) delay_iteration: Pause,
@@ -202,9 +209,16 @@ pub(crate) struct LoadArgs {
     /// "p99[Log in]>2s"; repeatable
     #[arg(long, value_name = "LIMIT", help_heading = RESULT)]
     pub(crate) fail_if: Vec<Limit>,
+    /// The same, but also end the test early when this has been true for 5
+    /// seconds, counting everything so far; repeatable
+    #[arg(long, value_name = "LIMIT", help_heading = RESULT)]
+    pub(crate) abort_if: Vec<Limit>,
     /// Write the result to this JSON file
     #[arg(long, value_name = "FILE", help_heading = RESULT)]
     pub(crate) report: Option<PathBuf>,
+    /// Write the result to this web page, to read or to send to others
+    #[arg(long, value_name = "FILE", help_heading = RESULT)]
+    pub(crate) html: Option<PathBuf>,
     /// Which percentiles of the response time to show, separated by commas
     #[arg(long, value_name = "LIST", value_delimiter = ',', default_value = "50,90,95,99",
           value_parser = percent, help_heading = RESULT)]
@@ -248,7 +262,7 @@ const LOAD_HELP: &str = "\
 Limits:
   avg, max, p95 and other percentiles take a time, failed and no-response a
   number or a percentage, and rate a number of requests per second. Without
-  limits, no request may fail.
+  --fail-if, no request may fail.
 
 Example of a configuration file:
   collection: shop.json

@@ -86,17 +86,7 @@ impl Console {
         self.heading("Settings");
         let width = report.settings.keys().map(|key| key.len()).max();
         for (key, value) in &report.settings {
-            let text = match value {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(items) => {
-                    let texts = items.iter().map(|item| match item.as_str() {
-                        Some(text) => text.to_owned(),
-                        None => item.to_string(),
-                    });
-                    texts.collect::<Vec<_>>().join(", ")
-                }
-                other => other.to_string(),
-            };
+            let text = setting(value).join(", ");
             self.line(&format!("  {key:<0$}  {text}", width.unwrap_or_default()));
         }
         self.heading("Requests");
@@ -168,10 +158,20 @@ impl Console {
         self.line(&format!(
             "Throughput     {} requests/s, {} received in {}",
             rounded(total.per_second),
-            bytes(usize::try_from(total.received).unwrap_or(usize::MAX)),
+            size(total.received),
             duration_text(Duration::from_millis((report.seconds * 1000.0) as u64)),
         ));
         let mut excluded = Vec::new();
+        if let Some(pace) = &report.pace {
+            let late = match pace.late {
+                0 => "on time".to_owned(),
+                late => format!("{} late by up to {}", grouped(late), time(pace.max)),
+            };
+            let (started, planned) = (grouped(pace.started), grouped(pace.planned));
+            self.line(&format!(
+                "Iterations     {started} of {planned} started, {late}"
+            ));
+        }
         if total.scripts > 0.0 {
             excluded.push(format!("{} average for scripts", time(total.scripts)));
         }
@@ -313,6 +313,16 @@ impl Console {
     }
 }
 
+/// The value of a setting, or several of them.
+pub(crate) fn setting(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::String(text) => vec![text.clone()],
+        serde_json::Value::Bool(true) => vec!["yes".into()],
+        serde_json::Value::Array(items) => items.iter().flat_map(setting).collect(),
+        other => vec![other.to_string()],
+    }
+}
+
 /// One line about the last second.
 fn now(progress: &Progress) -> String {
     let Moment {
@@ -375,7 +385,27 @@ pub(crate) fn time(millis: f64) -> String {
     }
 }
 
-fn shortened(text: &str, most: usize) -> String {
+/// `0.3%`; never 0% if there are some.
+pub(crate) fn share(part: u64, whole: u64) -> String {
+    let percent = part as f64 * 100.0 / whole.max(1) as f64;
+    match percent {
+        _ if part == 0 => "0%".into(),
+        ..0.05 => "<0.1%".into(),
+        99.95.. if part < whole => ">99.9%".into(),
+        _ => format!("{}%", rounded(percent)),
+    }
+}
+
+pub(crate) fn size(received: u64) -> String {
+    let received = usize::try_from(received).unwrap_or(usize::MAX);
+    if received >= 1_000_000_000 {
+        format!("{:.2} GB", received as f64 / 1e9)
+    } else {
+        bytes(received)
+    }
+}
+
+pub(crate) fn shortened(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         return text.to_owned();
     }
@@ -386,6 +416,15 @@ fn shortened(text: &str, most: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_are_never_rounded_away() {
+        assert_eq!(share(0, 100), "0%");
+        assert_eq!(share(1, 100_000), "<0.1%");
+        assert_eq!(share(3, 1000), "0.3%");
+        assert_eq!(share(99_999, 100_000), ">99.9%");
+        assert_eq!(share(5, 5), "100%");
+    }
 
     #[test]
     fn numbers_are_easy_to_read() {

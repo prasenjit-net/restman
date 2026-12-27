@@ -3,11 +3,12 @@ use super::{Icon, clock, heading, mark, remark, when};
 use crate::{
     app::{Command, LoadCommand},
     load::{
-        console::{count, grouped, rounded, time},
+        compare::{self, Change},
+        console::{count, grouped, rounded, setting, share, time},
         report::{Failure, Kind, Moment, Reason, Report, Request},
-        sessions::{Column, Section, Session, State, View},
+        sessions::{Column, Section, Session, State, View, rivals},
+        summary::{self, Tile, Tone},
     },
-    runner::bytes,
     ui::{
         chart::{self, Chart, Histogram, Look, Series},
         icons, response,
@@ -26,11 +27,23 @@ const MARGIN: f32 = 18.0;
 /// The least a tile needs.
 const TILE: f32 = 132.0;
 
-pub(super) fn show(ui: &mut Ui, session: &Session, view: &mut View, commands: &mut Vec<Command>) {
+pub(super) fn show(
+    ui: &mut Ui,
+    session: &Session,
+    sessions: &[Session],
+    view: &mut View,
+    commands: &mut Vec<Command>,
+) {
+    let rivals = if matches!(session.state, State::Done) {
+        rivals(sessions, session.id)
+    } else {
+        Vec::new()
+    };
     let margin = egui::Margin::symmetric(MARGIN as i8, 0);
     egui::Frame::new().inner_margin(margin).show(ui, |ui| {
         ui.add_space(14.0);
-        head(ui, session, commands);
+        let compared = (!rivals.is_empty()).then_some(view.compared.is_some());
+        head(ui, session, compared, commands);
     });
     let report = &session.report;
     let empty = report.timeline.is_empty() && report.total.count == 0;
@@ -52,18 +65,20 @@ pub(super) fn show(ui: &mut Ui, session: &Session, view: &mut View, commands: &m
         .auto_shrink(false)
         .show(ui, |ui| {
             egui::Frame::new().inner_margin(margin).show(ui, |ui| {
-                page(ui, session, view);
+                page(ui, session, &rivals, view);
                 ui.add_space(24.0);
             });
         });
 }
 
 /// Name, outcome and what to do.
-fn head(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
+///
+/// `compared` tells whether the test is compared with another, if it can be.
+fn head(ui: &mut Ui, session: &Session, compared: Option<bool>, commands: &mut Vec<Command>) {
     let report = &session.report;
     widgets::row(ui, 30.0, |ui| {
         widgets::rest(ui, |ui| {
-            buttons(ui, session, commands);
+            buttons(ui, session, compared, commands);
             ui.with_layout(Layout::left_to_right(egui::Align::Center), |ui| {
                 let (_, color, outcome) = mark(session);
                 let badge = capitalized(outcome);
@@ -98,9 +113,10 @@ fn head(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
         facts.push(clock(report));
     } else {
         facts.push(when(report));
-        if report.stopped {
+        if report.is_cut() {
             let after = chart::clock(report.seconds);
-            facts.push(format!("stopped after {after}"));
+            let how = if report.stopped { "stopped" } else { "ended" };
+            facts.push(format!("{how} after {after}"));
         }
     }
     let size = vec2(ui.available_width(), 20.0);
@@ -135,7 +151,7 @@ fn head(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
 }
 
 /// From the right.
-fn buttons(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
+fn buttons(ui: &mut Ui, session: &Session, compared: Option<bool>, commands: &mut Vec<Command>) {
     let id = session.id;
     let mut load = |command| commands.push(Command::Load(command));
     if let State::Running(running) = &session.state {
@@ -173,8 +189,24 @@ fn buttons(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
     {
         load(LoadCommand::Edit(id));
     }
+    let spacious = ui.available_width() > 420.0;
+    if spacious
+        && let Some(on) = compared
+        && ui
+            .add(egui::Button::new("Compare").selected(on))
+            .on_hover_text("Show what changed since an earlier test")
+            .clicked()
+    {
+        load(LoadCommand::Compare(id));
+    }
     let more = widgets::icon_button(ui, Icon::Dots, "More for this test");
     Popup::menu(&more).show(|ui| {
+        if !spacious && compared == Some(false) {
+            let icon = Some(Icon::Columns);
+            if menu_item(ui, true, icon, "Compare", "").clicked() {
+                load(LoadCommand::Compare(id));
+            }
+        }
         for (name, icon, command) in super::entries(session) {
             if roomy && matches!(command, LoadCommand::Edit(_)) {
                 continue;
@@ -186,7 +218,23 @@ fn buttons(ui: &mut Ui, session: &Session, commands: &mut Vec<Command>) {
     });
 }
 
-fn page(ui: &mut Ui, session: &Session, view: &mut View) {
+/// The test that another one is compared with.
+struct Before<'a> {
+    report: &'a Report,
+    /// For each request, how it was then.
+    requests: Vec<Option<&'a Request>>,
+}
+
+impl<'a> Before<'a> {
+    fn new(now: &Report, report: &'a Report) -> Self {
+        Self {
+            report,
+            requests: compare::pairs(now, report),
+        }
+    }
+}
+
+fn page(ui: &mut Ui, session: &Session, rivals: &[&Session], view: &mut View) {
     let report = &session.report;
     ui.add_space(12.0);
     if let State::Broken(reason) = &session.state {
@@ -197,10 +245,18 @@ fn page(ui: &mut Ui, session: &Session, view: &mut View) {
             true => (Icon::Check, colors().ok),
             false => (Icon::Cross, colors().bad),
         };
-        remark(ui, icon, color, &verdict(report));
+        remark(ui, icon, color, &report.explanation());
         ui.add_space(12.0);
     }
-    tiles(ui, &summary(report, session.is_running()));
+    if view.compared.is_some() && !rivals.is_empty() {
+        comparison(ui, report, rivals, &mut view.compared);
+    }
+    let before = rivals.iter().find(|rival| Some(rival.id) == view.compared);
+    let before = before.map(|rival| Before::new(report, &rival.report));
+    match &before {
+        Some(before) => tiles(ui, &summary::compared(report, before.report)),
+        None => tiles(ui, &summary::tiles(report, session.is_running())),
+    }
     for warning in &report.warnings {
         ui.add_space(8.0);
         remark(ui, Icon::Warning, colors().number, warning);
@@ -208,12 +264,12 @@ fn page(ui: &mut Ui, session: &Session, view: &mut View) {
     if !report.limits.is_empty() {
         limits(ui, report);
     }
-    charts(ui, report, &mut view.moment);
+    charts(ui, report, before.as_ref(), &mut view.moment);
     heading(ui, "Requests", |ui| {
         let answered = "Times are HTTP only, without scripts and connecting";
         ui.weak(answered);
     });
-    requests(ui, report, view);
+    requests(ui, report, before.as_ref(), view);
     if let Some(sent) = &report.by_scripts {
         ui.add_space(8.0);
         ui.weak(format!(
@@ -226,142 +282,54 @@ fn page(ui: &mut Ui, session: &Session, view: &mut View) {
     details(ui, session, view);
 }
 
-/// Why the test passed or failed, in a sentence.
-fn verdict(report: &Report) -> String {
-    let total = &report.total;
-    let all = count(total.count, "request");
-    let failed = match total.failed {
-        0 => format!("No request failed out of {}.", grouped(total.count)),
-        1 => format!("1 of {all} failed."),
-        failed => format!("{} of {all} failed.", grouped(failed)),
+/// Which test this one is compared with, and what was different.
+fn comparison(ui: &mut Ui, report: &Report, rivals: &[&Session], compared: &mut Option<u64>) {
+    let name = |session: &Session| {
+        let (_, _, outcome) = mark(session);
+        let text = format!("{}, {outcome}", capitalized(&when(&session.report)));
+        match session.report.name == report.name {
+            true => text,
+            false => format!("{}: {text}", session.report.name),
+        }
     };
-    let broken = report.limits.iter().filter(|limit| limit.broken).count();
-    match (report.limits.len(), broken) {
-        (0, _) if total.count == 0 => "No request was completed.".into(),
-        (0, _) => failed,
-        (1, 0) => format!("The limit was kept. {failed}"),
-        (2, 0) => format!("Both limits were kept. {failed}"),
-        (all, 0) => format!("All {all} limits were kept. {failed}"),
-        (1, _) => format!("The limit was broken. {failed}"),
-        (all, 1) => format!("1 of {all} limits was broken. {failed}"),
-        (all, broken) => format!("{broken} of {all} limits were broken. {failed}"),
-    }
-}
-
-struct Tile {
-    label: &'static str,
-    value: String,
-    unit: String,
-    note: String,
-    color: Color32,
-}
-
-impl Tile {
-    fn new(label: &'static str, value: String, note: String) -> Self {
-        let (value, unit) = match value.rsplit_once(' ') {
-            Some((value, unit)) => (value.to_owned(), unit.to_owned()),
-            None => (value, String::new()),
-        };
-        Self {
-            label,
-            value,
-            unit,
-            note,
-            color: colors().ink,
+    let current = rivals.iter().find(|rival| Some(rival.id) == *compared);
+    widgets::row(ui, 30.0, |ui| {
+        ui.weak("Compared with");
+        let chosen = current.map(|rival| name(rival)).unwrap_or_default();
+        let width = (ui.available_width() - 50.0).clamp(100.0, 260.0);
+        let combo = egui::ComboBox::from_id_salt("compared")
+            .width(width)
+            .truncate()
+            .selected_text(chosen)
+            .show_ui(ui, |ui| {
+                for rival in rivals {
+                    let on = Some(rival.id) == *compared;
+                    if ui.selectable_label(on, name(rival)).clicked() {
+                        *compared = Some(rival.id);
+                    }
+                }
+            });
+        theme::named(combo.response, "Compared with");
+        if widgets::close_button(ui, "Stop comparing").clicked() {
+            *compared = None;
+        }
+    });
+    if let Some(before) = current.map(|rival| &rival.report) {
+        let differences = compare::differences(report, before);
+        if !differences.is_empty() {
+            ui.add_space(4.0);
+            let text = format!("Changed settings: {}", differences.join("; "));
+            ui.add(Label::new(RichText::new(text).color(colors().dim)).wrap());
         }
     }
+    ui.add_space(8.0);
 }
 
-/// The numbers to see first.
-fn summary(report: &Report, running: bool) -> Vec<Tile> {
-    let total = &report.total;
-    let known = |value: f64| match total.answered() {
-        0 => "–".into(),
-        _ => time(value),
-    };
-    let last = report.timeline.last().copied().unwrap_or_default();
-    let mut tiles = Vec::new();
-    if running {
-        let users = grouped(last.users as u64);
-        tiles.push(Tile::new(
-            "Users now",
-            users,
-            format!("of {} at most", grouped(report.users as u64)),
-        ));
-    }
-    tiles.push(Tile::new(
-        "Requests",
-        grouped(total.count),
-        if running {
-            format!("{} received", size(total.received))
-        } else {
-            let iterations = count(report.iterations, "iteration");
-            format!("in {iterations}")
-        },
-    ));
-    let per_second = if running {
-        rate(&last)
-    } else {
-        total.per_second
-    };
-    tiles.push(Tile::new(
-        "Throughput",
-        format!("{} req/s", rounded(per_second)),
-        if running {
-            format!("{} on average", rounded(total.per_second))
-        } else {
-            format!("{} received", size(total.received))
-        },
-    ));
-    tiles.push(Tile::new(
-        "Response time, p95",
-        known(total.percentile(95.0)),
-        match total.answered() {
-            0 => "no response".into(),
-            _ => spread(total),
-        },
-    ));
-    tiles.push(Tile {
-        color: if total.failed > 0 {
-            colors().bad
-        } else {
-            colors().ink
-        },
-        ..Tile::new(
-            "Failed",
-            share(total.failed, total.count),
-            match (total.failed, total.no_response) {
-                (0, _) => "every request passed".into(),
-                (failed, 0) => count(failed, "request"),
-                (failed, none) if failed == none => {
-                    format!("{}, unanswered", count(failed, "request"))
-                }
-                (failed, none) => {
-                    format!("{}, {} unanswered", count(failed, "request"), grouped(none))
-                }
-            },
-        )
-    });
-    tiles
-}
-
-/// `p50 91, p99 300 ms`, or with both units where they differ.
-fn spread(request: &Request) -> String {
-    let median = time(request.percentile(50.0));
-    let slow = time(request.percentile(99.0));
-    let median = match (median.split_once(' '), slow.split_once(' ')) {
-        (Some((number, unit)), Some((_, other))) if unit == other => number,
-        _ => median.as_str(),
-    };
-    format!("p50 {median}, p99 {slow}")
-}
-
-fn size(received: u64) -> String {
-    let received = usize::try_from(received).unwrap_or(usize::MAX);
-    if received >= 1_000_000_000 {
-        format!("{:.2} GB", received as f64 / 1e9)
-    } else {
-        bytes(received)
+fn toned(tone: Tone, plain: Color32) -> Color32 {
+    match tone {
+        Tone::Plain => plain,
+        Tone::Good => colors().ok,
+        Tone::Bad => colors().bad,
     }
 }
 
@@ -410,10 +378,12 @@ fn tiles(ui: &mut Ui, tiles: &[Tile]) {
                 widgets::line(ui, pos2(x, top + y), align, text, font, color, room)
             };
             text(ui, x, 27.0, tile.label, theme::sans(11.5), colors().faint);
-            let value = text(ui, x, 54.0, &tile.value, theme::bold(21.0), tile.color);
+            let color = toned(tile.tone, colors().ink);
+            let value = text(ui, x, 54.0, &tile.value, theme::bold(21.0), color);
             let unit = value.right() + 4.0;
             text(ui, unit, 51.5, &tile.unit, theme::sans(12.0), colors().dim);
-            text(ui, x, 71.0, &tile.note, theme::sans(11.5), colors().dim);
+            let color = toned(tile.note_tone, colors().dim);
+            text(ui, x, 71.0, &tile.note, theme::sans(11.5), color);
         }
     }
 }
@@ -424,6 +394,8 @@ struct Head {
     name: &'static str,
     width: f32,
     column: Option<Column>,
+    /// It tells how much the column before it has changed.
+    change: bool,
 }
 
 const fn heads<const N: usize>(names: [(&'static str, f32); N]) -> [Head; N] {
@@ -431,6 +403,7 @@ const fn heads<const N: usize>(names: [(&'static str, f32); N]) -> [Head; N] {
         name: "",
         width: 0.0,
         column: None,
+        change: false,
     }; N];
     let mut index = 0;
     while index < N {
@@ -585,11 +558,7 @@ fn limits(ui: &mut Ui, report: &Report) {
     }
 }
 
-fn rate(moment: &Moment) -> f64 {
-    moment.count as f64 / moment.length.max(0.001)
-}
-
-fn charts(ui: &mut Ui, report: &Report, moment: &mut Option<f64>) {
+fn charts(ui: &mut Ui, report: &Report, before: Option<&Before>, moment: &mut Option<f64>) {
     let timeline = &report.timeline;
     // One second is a point and not yet a line.
     if timeline.len() < 2 {
@@ -600,7 +569,7 @@ fn charts(ui: &mut Ui, report: &Report, moment: &mut Option<f64>) {
         .iter()
         .map(|moment| (moment.seconds - moment.length / 2.0).max(0.0))
         .collect();
-    let end = report.planned_seconds.filter(|_| !report.stopped);
+    let end = report.planned_seconds.filter(|_| !report.is_cut());
     let end = end.unwrap_or_default().max(report.seconds);
     let series = |name, color, look, value: &dyn Fn(&Moment) -> Option<f64>| Series {
         name,
@@ -614,14 +583,14 @@ fn charts(ui: &mut Ui, report: &Report, moment: &mut Option<f64>) {
             Some(moment.users as f64)
         }),
         series("Requests", colors().key, Look::Area, &|moment| {
-            Some(rate(moment))
+            Some(moment.rate())
         }),
         Series {
-            values: failures_over_time(timeline),
+            values: summary::failures_over_time(timeline),
             ..series("Failed", colors().bad, Look::Line, &|_| None)
         },
     ];
-    let latency = [
+    let mut latency = vec![
         series("p50", colors().key, Look::Thin, &|moment| {
             answered(moment.p50)
         }),
@@ -629,14 +598,21 @@ fn charts(ui: &mut Ui, report: &Report, moment: &mut Option<f64>) {
             answered(moment.p95)
         }),
     ];
+    if let Some(before) = before {
+        let earlier = Series {
+            values: compare::p95_at(&times, &before.report.timeline),
+            ..series("p95 before", colors().dim, Look::Before, &|_| None)
+        };
+        latency.insert(0, earlier);
+    }
     // Without failures there is no need for a line along the axis.
     let throughput = if report.total.failed > 0 {
         &throughput[..]
     } else {
         &throughput[..2]
     };
-    let before = moment.take();
-    let mut pointed = before;
+    let last = moment.take();
+    let mut pointed = last;
     let mut touched = None;
     let chart = |name, series, label| Chart {
         name,
@@ -659,35 +635,26 @@ fn charts(ui: &mut Ui, report: &Report, moment: &mut Option<f64>) {
         chart.sides = sides;
         heading(ui, chart.name, |ui| chart::legend(ui, chart.series));
         let place = ui.cursor().min;
-        chart.show(ui, &mut pointed, |ui, index| about(ui, &timeline[index]));
+        chart.show(ui, &mut pointed, |ui, index| {
+            let earlier = before.map(|_| latency[0].values[index]);
+            about(ui, &timeline[index], earlier);
+        });
         let area = Rect::from_min_max(place, pos2(ui.max_rect().right(), ui.cursor().top()));
         if ui.rect_contains_pointer(area) {
             touched = pointed;
         }
     }
     *moment = touched;
-    if *moment != before {
+    if *moment != last {
         // The other chart follows.
         ui.ctx().request_repaint();
     }
 }
 
-/// Failed requests per second, where there are any. A line along the axis
-/// would only be in the way.
-fn failures_over_time(timeline: &[Moment]) -> Vec<Option<f64>> {
-    let failed = |index: usize| timeline.get(index).map_or(0, |moment| moment.failed);
-    let values = timeline.iter().enumerate().map(|(index, moment)| {
-        // The line starts and ends at the axis.
-        let near = failed(index.wrapping_sub(1)) + moment.failed + failed(index + 1);
-        (near > 0).then(|| moment.failed as f64 / moment.length.max(0.001))
-    });
-    values.collect()
-}
-
 /// All values of one moment.
-fn about(ui: &mut Ui, moment: &Moment) {
+fn about(ui: &mut Ui, moment: &Moment, earlier: Option<Option<f64>>) {
     ui.spacing_mut().item_spacing.y = 0.0;
-    ui.set_width(136.0);
+    ui.set_width(if earlier.is_some() { 156.0 } else { 136.0 });
     let from = (moment.seconds - moment.length).max(0.0);
     let title = format!("{} – {}", chart::clock(from), chart::clock(moment.seconds));
     let known = |value: f64| match value {
@@ -717,18 +684,23 @@ fn about(ui: &mut Ui, moment: &Moment) {
     line(22.0, &title, theme::bold(12.0), "", ink);
     for (name, value, color) in [
         ("Users", grouped(moment.users as u64), ink),
-        ("Requests", format!("{}/s", rounded(rate(moment))), ink),
+        ("Requests", format!("{}/s", rounded(moment.rate())), ink),
         ("Failed", grouped(moment.failed), failed),
         ("p50", known(moment.p50), ink),
         ("p95", known(moment.p95), ink),
     ] {
         line(19.0, name, theme::sans(12.5), &value, color);
     }
+    if let Some(p95) = earlier {
+        let value = known(p95.unwrap_or_default());
+        let font = theme::sans(12.5);
+        line(19.0, "p95 before", font, &value, colors().dim);
+    }
 }
 
 /// The columns for a table of this width. The least important ones go first.
-fn columns(width: f32) -> Vec<Head> {
-    let all = [
+fn columns(width: f32, compared: bool) -> Vec<Head> {
+    let usual = [
         ("Request", 170.0, Column::Name, 0),
         ("Count", 66.0, Column::Count, 0),
         ("Per second", 80.0, Column::Rate, 4),
@@ -739,21 +711,56 @@ fn columns(width: f32) -> Vec<Head> {
         ("p99", 64.0, Column::P99, 2),
         ("Longest", 68.0, Column::Max, 3),
     ];
+    let with_changes = [
+        ("Request", 170.0, Column::Name, 0),
+        ("Per second", 80.0, Column::Rate, 3),
+        ("Failed", 64.0, Column::Failed, 0),
+        ("p50", 64.0, Column::Median, 1),
+        ("p95", 64.0, Column::P95, 0),
+        ("p99", 64.0, Column::P99, 2),
+    ];
+    let all = if compared {
+        &with_changes[..]
+    } else {
+        &usual[..]
+    };
+    let more = |column: Column| match column {
+        Column::Name => 0.0,
+        Column::Failed if compared => 72.0,
+        _ if compared => CHANGE,
+        _ => 0.0,
+    };
     let mut dropped = 6;
     loop {
         let kept = all.iter().filter(|(_, _, _, rank)| *rank < dropped);
-        let needed: f32 = kept.clone().map(|(_, width, ..)| width).sum();
+        let needed = kept
+            .clone()
+            .map(|(_, width, column, _)| width + more(*column));
+        let needed: f32 = needed.sum();
         if needed <= width || dropped == 1 {
-            let heads = kept.map(|(name, width, column, _)| Head {
-                name,
-                width: *width,
-                column: Some(*column),
+            let heads = kept.flat_map(|(name, width, column, _)| {
+                let value = Head {
+                    name,
+                    width: *width,
+                    column: Some(*column),
+                    change: false,
+                };
+                let change = Head {
+                    name: "Change",
+                    width: more(*column),
+                    column: None,
+                    change: true,
+                };
+                [Some(value), Some(change).filter(|head| head.width > 0.0)]
             });
-            return heads.collect();
+            return heads.flatten().collect();
         }
         dropped -= 1;
     }
 }
+
+/// The width of what tells how much a value changed.
+const CHANGE: f32 = 62.0;
 
 fn value(request: &Request, column: Column) -> f64 {
     match column {
@@ -799,13 +806,22 @@ fn next_sort(sort: Option<(Column, bool)>, clicked: Column) -> Option<(Column, b
     }
 }
 
-fn requests(ui: &mut Ui, report: &Report, view: &mut View) {
-    let heads = columns(ui.available_width());
+fn requests(ui: &mut Ui, report: &Report, before: Option<&Before>, view: &mut View) {
+    let heads = columns(ui.available_width(), before.is_some());
     if let Some(column) = table_head(ui, &heads, view.sort) {
         view.sort = next_sort(view.sort, column);
     }
-    let texts = |request: &Request, ink: Color32| -> Vec<_> {
-        let cell = |head: &Head| {
+    let texts = |request: &Request, then: Option<&Request>, ink: Color32| -> Vec<_> {
+        let cell = |(index, head): (usize, &Head)| {
+            if head.change {
+                let column = heads[index - 1].column.unwrap_or(Column::Name);
+                let change = then.map(|then| changed(request, then, column));
+                let change = change.unwrap_or(Change {
+                    text: "new".into(),
+                    tone: Tone::Plain,
+                });
+                return (change.text, toned(change.tone, colors().faint));
+            }
             let column = head.column.unwrap_or(Column::Name);
             let known = |value: f64| match request.answered() {
                 0 => ("–".into(), colors().faint),
@@ -825,7 +841,7 @@ fn requests(ui: &mut Ui, report: &Report, view: &mut View) {
                 column => known(value(request, column)),
             }
         };
-        heads.iter().skip(1).map(cell).collect()
+        heads.iter().enumerate().skip(1).map(cell).collect()
     };
     let font = theme::mono(12.0);
     for index in sorted(&report.requests, view.sort) {
@@ -841,7 +857,9 @@ fn requests(ui: &mut Ui, report: &Report, view: &mut View) {
         widgets::method(ui, rect.left_center() + vec2(10.0, 0.0), &request.method);
         let name = theme::sans(13.0);
         first_cell(ui, rect, &heads, 48.0, &request.name, name, colors().ink);
-        cells(ui, rect, &heads, &texts(request, colors().ink), &font);
+        let then = before.and_then(|before| before.requests[index]);
+        let texts = texts(request, then, colors().ink);
+        cells(ui, rect, &heads, &texts, &font);
         if response.clicked() {
             view.request = (!selected).then_some(index);
             view.failure = None;
@@ -854,18 +872,18 @@ fn requests(ui: &mut Ui, report: &Report, view: &mut View) {
         let name = theme::bold(13.0);
         first_cell(ui, rect, &heads, 10.0, "All requests", name, colors().ink);
         let font = theme::mono_bold(12.0);
-        cells(ui, rect, &heads, &texts(&report.total, colors().ink), &font);
+        let then = before.map(|before| &before.report.total);
+        let texts = texts(&report.total, then, colors().ink);
+        cells(ui, rect, &heads, &texts, &font);
     }
 }
 
-/// `0.3%`; never 0% if there are some.
-fn share(part: u64, whole: u64) -> String {
-    let percent = part as f64 * 100.0 / whole.max(1) as f64;
-    match percent {
-        _ if part == 0 => "0%".into(),
-        ..0.05 => "<0.1%".into(),
-        99.95.. if part < whole => ">99.9%".into(),
-        _ => format!("{}%", rounded(percent)),
+fn changed(now: &Request, before: &Request, column: Column) -> Change {
+    let (now_value, before_value) = (value(now, column), value(before, column));
+    match column {
+        Column::Failed => Change::of_failures(now, before),
+        Column::Name | Column::Count | Column::Rate => Change::of_rate(now_value, before_value),
+        _ => Change::of_time(now_value, before_value),
     }
 }
 
@@ -979,7 +997,7 @@ fn failures(ui: &mut Ui, scope: &Scope, running: bool, open: &mut Option<usize>)
     reasons.sort_by_key(|(_, reason)| std::cmp::Reverse(reason.count));
     table_head(ui, &HEADS, None);
     for (request, reason) in reasons {
-        let text = describe(reason);
+        let text = reason.text();
         let (rect, response) = table_row(ui, &text, Sense::hover());
         if response.hovered() {
             theme::hovered(ui, rect, 4.0);
@@ -1039,13 +1057,6 @@ fn failures(ui: &mut Ui, scope: &Scope, running: bool, open: &mut Option<usize>)
     heading(ui, "Examples", |_| {});
     for (index, failure) in examples.into_iter().enumerate() {
         example(ui, index, failure, open);
-    }
-}
-
-fn describe(reason: &Reason) -> String {
-    match &reason.test {
-        Some(test) => format!("{test}: {}", reason.message),
-        None => reason.message.clone(),
     }
 }
 
@@ -1322,22 +1333,9 @@ fn times(ui: &mut Ui, request: &Request) {
 }
 
 fn settings(ui: &mut Ui, report: &Report) {
-    let text = |value: &serde_json::Value| match value {
-        serde_json::Value::String(text) => text.clone(),
-        serde_json::Value::Bool(true) => "yes".into(),
-        serde_json::Value::Array(items) => {
-            let texts = items.iter().map(|item| match item.as_str() {
-                Some(text) => text.to_owned(),
-                None => item.to_string(),
-            });
-            texts.collect::<Vec<_>>().join("\n")
-        }
-        other => other.to_string(),
-    };
-    let settings = report.settings.iter();
-    let settings = settings.filter(|(name, _)| !["report", "progress"].contains(&name.as_str()));
-    let rows: Vec<_> = settings
-        .map(|(name, value)| (name.clone(), text(value)))
+    let rows: Vec<_> = report
+        .shown_settings()
+        .map(|(name, value)| (name.clone(), setting(value).join("\n")))
         .collect();
     let started = report.started.to_zoned(jiff::tz::TimeZone::system());
     let took = Duration::from_secs(report.seconds.round() as u64);
@@ -1369,7 +1367,6 @@ fn capitalized(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::load::report::Limited;
 
     fn request(name: &str, count: u64, failed: u64, p95: f64) -> Request {
         Request {
@@ -1400,49 +1397,16 @@ mod tests {
     }
 
     #[test]
-    fn units_are_not_repeated() {
-        let mut request = request("a", 1, 0, 0.0);
-        request.percentiles = [("p50".to_owned(), 91.0), ("p99".to_owned(), 300.0)].into();
-        assert_eq!(spread(&request), "p50 91, p99 300 ms");
-        request.percentiles.insert("p99".into(), 1300.0);
-        assert_eq!(spread(&request), "p50 91 ms, p99 1.3 s");
-    }
-
-    #[test]
-    fn failures_are_never_rounded_away() {
-        assert_eq!(share(0, 100), "0%");
-        assert_eq!(share(1, 100_000), "<0.1%");
-        assert_eq!(share(3, 1000), "0.3%");
-        assert_eq!(share(99_999, 100_000), ">99.9%");
-        assert_eq!(share(5, 5), "100%");
-    }
-
-    #[test]
     fn narrow_tables_keep_what_matters() {
         let names = |width: f32| {
-            let columns = columns(width);
+            let columns = columns(width, false);
             columns.iter().map(|head| head.name).collect::<Vec<_>>()
         };
         assert_eq!(names(900.0).len(), 9);
         assert!(!names(660.0).contains(&"Average") && names(660.0).contains(&"p99"));
         assert_eq!(names(100.0), ["Request", "Count", "Failed", "p95"]);
-    }
-
-    #[test]
-    fn the_verdict_gives_the_reason() {
-        let mut report = Report {
-            total: request("Total", 1200, 0, 1.0),
-            ..Report::default()
-        };
-        assert_eq!(verdict(&report), "No request failed out of 1,200.");
-        report.total.failed = 3;
-        assert_eq!(verdict(&report), "3 of 1,200 requests failed.");
-        let limit = |broken| Limited {
-            broken,
-            ..Limited::default()
-        };
-        report.limits = vec![limit(true), limit(false)];
-        let expected = "1 of 2 limits was broken. 3 of 1,200 requests failed.";
-        assert_eq!(verdict(&report), expected);
+        let changes = columns(100.0, true);
+        let changes: Vec<_> = changes.iter().map(|head| head.change).collect();
+        assert_eq!(changes, [false, false, true, false, true]);
     }
 }
