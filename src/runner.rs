@@ -5,8 +5,8 @@ use crate::{
 };
 use restman_collection::{Collection, Document, Environment, EnvironmentValue};
 use restman_engine::{
-    ClientCertificate, ClientOptions, Event, HttpVersion, ProxySettings, RunOptions, Scope,
-    Summary, Variables, parse_data, run as run_engine,
+    ClientCertificate, ClientOptions, Event, HttpVersion, ProxySettings, Response, RunOptions,
+    Scope, Summary, Variables, parse_data, run as run_engine,
 };
 use serde_json::Value;
 use std::{
@@ -300,34 +300,7 @@ impl Printer {
                     self.line(&format!("  {text}"));
                 }
             }
-            Event::Received { response } => {
-                let style = match response.status {
-                    ..300 => GREEN,
-                    300..400 => YELLOW,
-                    _ => RED,
-                };
-                let status = format!("{} {}", response.status, response.reason);
-                let status = self.paint(style, status.trim_end());
-                let mut details = format!(
-                    "{}, {}",
-                    bytes(response.transferred),
-                    millis(response.timings.total)
-                );
-                match response.redirects.len() {
-                    0 => {}
-                    1 => details.push_str(", 1 redirect"),
-                    count => details.push_str(&format!(", {count} redirects")),
-                }
-                let details = self.paint(DIM, &details);
-                self.line(&format!("  {status}  {details}"));
-                if self.verbose && !response.body.is_empty() {
-                    let body = match std::str::from_utf8(&response.body) {
-                        Ok(text) => text.trim_end().to_owned(),
-                        Err(_) => format!("({} of binary data)", bytes(response.body.len())),
-                    };
-                    self.line(&body);
-                }
-            }
+            Event::Received { response } => self.response(response),
             Event::Failed { failure } => self.failure("request failed", &failure.to_string()),
             Event::ScriptFailed { listen, failure } => {
                 self.failure(&format!("{listen} script failed"), &failure.to_string());
@@ -377,6 +350,35 @@ impl Printer {
                 self.line(&format!("  {text}"));
             }
             Event::RequestFinished { .. } => {}
+        }
+    }
+
+    fn response(&mut self, response: &Response) {
+        let style = match response.status {
+            ..300 => GREEN,
+            300..400 => YELLOW,
+            _ => RED,
+        };
+        let status = format!("{} {}", response.status, response.reason);
+        let status = self.paint(style, status.trim_end());
+        let mut details = format!(
+            "{}, {}",
+            bytes(response.transferred),
+            millis(response.timings.total)
+        );
+        match response.redirects.len() {
+            0 => {}
+            1 => details.push_str(", 1 redirect"),
+            count => details.push_str(&format!(", {count} redirects")),
+        }
+        let details = self.paint(DIM, &details);
+        self.line(&format!("  {status}  {details}"));
+        if self.verbose && !response.body.is_empty() {
+            let body = match std::str::from_utf8(&response.body) {
+                Ok(text) => text.trim_end().to_owned(),
+                Err(_) => format!("({} of binary data)", bytes(response.body.len())),
+            };
+            self.line(&body);
         }
     }
 
