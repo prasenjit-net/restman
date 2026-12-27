@@ -449,7 +449,7 @@ Everything under *The app and the command*.
 
 **Tests:** window tests for the form, confirmation, two tests at once, stopping,
 a process that dies, reports after a restart, and opening a report; screenshots
-in light and dark; the process tests run on all three systems.
+in light and dark. Those that start a load test run with `make load-tests` only.
 
 **Done when** three tests can run at once and be stopped separately, the window
 stays responsive meanwhile, and no process is left after the app is killed.

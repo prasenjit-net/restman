@@ -17,7 +17,7 @@ test: ## Run all tests but the load tests
 	cargo test --workspace
 
 load-tests: ## Run the load tests, which CI does not
-	cargo test -p restman-engine -p restman --test load -- --ignored
+	cargo test -p restman-engine -p restman --test load --bin restman -- --ignored --skip acts_as_the_command
 
 lint: ## Clippy with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings

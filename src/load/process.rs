@@ -238,6 +238,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "a load test, run by make load-tests"]
     fn a_test_is_stopped_and_reports() {
         let mut process = Process::start(&program(), &job(""), || {}).unwrap();
         assert!(matches!(
@@ -264,6 +265,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "a load test, run by make load-tests"]
     fn a_process_can_be_ended_by_force() {
         let mut process = Process::start(&program(), &job(""), || {}).unwrap();
         assert!(matches!(

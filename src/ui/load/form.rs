@@ -5,7 +5,7 @@ use crate::{
     load::{
         console::count,
         form::{Checked, Choice, Form, LimitRow, StageRow, Targets, choices},
-        values::{duration, duration_text, pause},
+        values::{MOST_USERS, duration, duration_text, pause},
     },
     ui::{
         chart::{self, Chart, Look, Series},
@@ -294,7 +294,7 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
                     let label = format!("Time of stage {}", index + 1);
                     time(ui, &label, &mut stage.time, "1m");
                     ui.label("go to");
-                    let users = DragValue::new(&mut stage.users).range(0..=10_000);
+                    let users = DragValue::new(&mut stage.users).range(0..=MOST_USERS);
                     number(ui, &format!("Users of stage {}", index + 1), users);
                     ui.label(if stage.users == 1 { "user" } else { "users" });
                     if last > 1 && widgets::close_button(ui, "Remove stage").clicked() {
@@ -314,7 +314,7 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
         });
     } else {
         row(ui, "", |ui| {
-            let users = DragValue::new(&mut form.users).range(1..=10_000);
+            let users = DragValue::new(&mut form.users).range(1..=MOST_USERS);
             number(ui, "Number of users", users);
             ui.weak("at once, each going through the requests again and again");
         });
