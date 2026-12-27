@@ -244,6 +244,9 @@ pub(crate) struct Stats {
     pub(crate) iterations: u64,
     /// Time users waited because scripts of others were running.
     pub(crate) waited: Duration,
+    /// How long after their time iterations started, if they have one.
+    pub(crate) delays: Times,
+    pub(crate) late: u64,
     /// A limit of this computer was reached.
     pub(crate) limit: Option<&'static str>,
 }

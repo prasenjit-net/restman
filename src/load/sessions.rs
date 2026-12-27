@@ -79,6 +79,8 @@ pub(crate) struct View {
     pub(crate) sort: Option<(Column, bool)>,
     /// The time under the pointer, in seconds.
     pub(crate) moment: Option<f64>,
+    /// The session this one is compared with.
+    pub(crate) compared: Option<u64>,
     /// The failure that is unfolded.
     pub(crate) failure: Option<usize>,
 }
@@ -125,6 +127,24 @@ impl Running {
     }
 }
 
+/// What a session can be compared with: first those of the same collection
+/// before it, from the latest on, then later ones, and then everything else.
+pub(crate) fn rivals(sessions: &[Session], id: u64) -> Vec<&Session> {
+    let Some(this) = sessions.iter().find(|session| session.id == id) else {
+        return Vec::new();
+    };
+    let others = sessions.iter().filter(|session| {
+        let done = matches!(session.state, State::Done);
+        session.id != id && done && session.report.total.count > 0
+    });
+    let mut others: Vec<_> = others.collect();
+    others.sort_by_key(|other| {
+        let same = other.report.name == this.report.name;
+        (!same, other.report.started > this.report.started)
+    });
+    others
+}
+
 impl Loads {
     /// Keep reports in this folder, and look for those that are there.
     pub(crate) fn restored(directory: PathBuf) -> Self {
@@ -168,6 +188,16 @@ impl Loads {
             };
         }
         self.shown = id;
+    }
+
+    /// Compare what is shown with the test before it, or stop comparing.
+    pub(crate) fn compare(&mut self) {
+        let others = self.shown.map(|id| rivals(&self.sessions, id));
+        let first = others.and_then(|others| others.first().map(|other| other.id));
+        self.view.compared = match self.view.compared {
+            Some(_) => None,
+            None => first,
+        };
     }
 
     /// Tests that go on until somebody stops them.
@@ -319,6 +349,7 @@ impl Loads {
                 .map_err(|error| format!("cannot delete {}: {error}", file.display()))?;
         }
         self.sessions.remove(index);
+        self.view.compared = self.view.compared.filter(|compared| *compared != id);
         if self.shown == Some(id) {
             self.show(None);
         }

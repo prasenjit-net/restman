@@ -12,6 +12,7 @@ use crate::{
     app::{Command, Intent, LoadCommand, OpenCollection, OpenEnvironment},
     load::{
         console::count,
+        figures::amount,
         report::Report,
         sessions::{Loads, Session, State},
     },
@@ -66,7 +67,9 @@ pub(crate) fn show(ui: &mut Ui, loads: &mut Loads, around: &Around, commands: &m
         } = loads;
         let session = sessions.iter().find(|session| Some(session.id) == shown);
         match (session, form) {
-            (Some(session), _) => report::show(ui, session, view, commands),
+            (Some(session), _) => {
+                report::show(ui, session, sessions, view, commands);
+            }
             (None, Some(form)) => form::show(ui, form, others, around, commands),
             (None, None) => {
                 let text = "Open the collection whose requests you want to send.";
@@ -195,6 +198,7 @@ fn entries(session: &Session) -> Vec<(&'static str, Icon, LoadCommand)> {
     let mut entries = vec![("Settings…", Icon::Gear, LoadCommand::Edit(id))];
     let broken = matches!(session.state, State::Broken(_));
     if !broken {
+        entries.push(("Export HTML…", Icon::Download, LoadCommand::ExportPage(id)));
         entries.push(("Export JSON…", Icon::Download, LoadCommand::Export(id)));
     }
     entries.push(if session.foreign || broken {
@@ -317,7 +321,14 @@ pub(crate) fn question(intent: &Intent) -> String {
     };
     let time = intent.time.map(|time| format!(" for {}", spoken(time)));
     let time = time.unwrap_or_default();
-    format!("Restman will send requests to {hosts} as {users}{time}.")
+    match intent.rate {
+        Some(rate) => format!(
+            "Restman will send requests to {hosts}{time}, starting {} iterations per second \
+             as up to {users}.",
+            amount(rate)
+        ),
+        None => format!("Restman will send requests to {hosts} as {users}{time}."),
+    }
 }
 
 /// `1 hour 30 minutes`
@@ -382,6 +393,7 @@ mod tests {
             hosts: vec!["a.test".into()],
             unknown: false,
             users: 50,
+            rate: None,
             time: Some(Duration::from_secs(3690)),
         };
         assert_eq!(
@@ -391,5 +403,12 @@ mod tests {
         intent.hosts.extend(["b.test".into(), "c.test:81".into()]);
         intent.time = None;
         assert!(question(&intent).contains("a.test, b.test and c.test:81 as 50 users."));
+        intent.hosts.truncate(1);
+        (intent.rate, intent.time) = (Some(1.5), Some(Duration::from_secs(60)));
+        assert_eq!(
+            question(&intent),
+            "Restman will send requests to a.test for 1 minute, starting 1.5 iterations per \
+             second as up to 50 users."
+        );
     }
 }

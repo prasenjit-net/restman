@@ -135,6 +135,17 @@ impl Limit {
         (!known).then_some(name)
     }
 
+    /// Whether there is anything to measure yet.
+    pub(crate) fn has_begun(&self, total: &Request, requests: &[Request]) -> bool {
+        match self.request {
+            None => total.count > 0,
+            Some(_) => {
+                let mut requests = requests.iter();
+                requests.any(|request| self.applies_to(request) && request.count > 0)
+            }
+        }
+    }
+
     pub(crate) fn check(&self, total: &Request, requests: &[Request]) -> Limited {
         let measured: Vec<_> = if self.request.is_none() {
             vec![self.measure(total)]

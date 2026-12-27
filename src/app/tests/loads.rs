@@ -287,6 +287,60 @@ fn a_report_fits_every_window_and_theme() {
     harness.get_by_label("Load test");
 }
 
+#[test]
+fn a_report_is_compared_with_an_earlier_one() {
+    let mut earlier = sample("Shop API", true);
+    earlier.started -= jiff::SignedDuration::from_hours(26);
+    earlier.settings.insert("users".into(), 20.into());
+    for moment in &mut earlier.timeline {
+        moment.p95 *= 0.8;
+    }
+    for request in earlier.requests.iter_mut().chain([&mut earlier.total]) {
+        request.per_second *= 0.97;
+        for time in request.percentiles.values_mut() {
+            *time *= 0.8;
+        }
+    }
+    earlier.requests[4].name = "Stock / Count stock".into();
+    let mut other = sample("Another API", true);
+    other.started -= jiff::SignedDuration::from_hours(1);
+    let reports = [earlier, other, sample("Shop API", false)];
+    let mut harness = reading(&reports, [1440.0, 900.0]);
+    click(&mut harness, "Compare");
+    // It begins with the one before of the same collection.
+    let app = harness.state();
+    let compared = app.loads.view.compared.unwrap();
+    assert!(app.loads.session(compared).unwrap().report.settings["users"] == 20);
+    harness.get_by_label_contains("Changed settings: users 20 \u{2192} none");
+    screenshot(&mut harness, "load-compare");
+    scroll(&mut harness, 420.0);
+    screenshot(&mut harness, "load-compare-table");
+    assert_eq!(
+        harness.query_all_by_label("p95 before").count(),
+        1,
+        "the chart has its line"
+    );
+    click(&mut harness, "Sort by p95");
+    scroll(&mut harness, -5000.0);
+    click(&mut harness, "Switch theme");
+    wait(&mut harness);
+    screenshot(&mut harness, "load-compare-light");
+    click(&mut harness, "Stop comparing");
+    assert!(harness.state().loads.view.compared.is_none());
+    assert!(harness.query_by_label("p95 before").is_none());
+
+    // The menu has it where there is no room.
+    let mut harness = reading(&reports, [760.0, 640.0]);
+    if let Some(folder) = std::env::var_os("RESTMAN_SCREENSHOTS") {
+        let page = crate::load::html::page(&reports[2]);
+        fs::write(Path::new(&folder).join("load-report.html"), page).unwrap();
+    }
+    click(&mut harness, "More for this test");
+    click(&mut harness, "Compare");
+    assert!(harness.state().loads.view.compared.is_some());
+    screenshot(&mut harness, "load-compare-small");
+}
+
 /// Two requests, one with a test, to a server that takes some time.
 fn slow_project(directory: &Path) -> (Server, PathBuf) {
     let server = Server::start(|_| {
@@ -550,6 +604,53 @@ fn reports_are_kept_and_can_be_repeated() {
     assert_eq!((harness.state().loads.sessions.len(), kept()), (1, 1));
 }
 
+/// A form for a fixed rate that ends early if requests fail.
+fn rated(path: &Path) -> Harness<'static, RestmanApp> {
+    let mut harness = testing(path);
+    load(&mut harness, LoadCommand::SetUp(at(&[])));
+    click(&mut harness, "For a fixed rate");
+    let form = form(&mut harness);
+    form.limits.push(crate::load::form::LimitRow::new("p95"));
+    form.limits[0].value = "30s".into();
+    (form.rate, form.most_users) = ("60/s".into(), 40);
+    (form.duration, form.ramp_up) = ("2s".into(), "1s".into());
+    form.limits.push(crate::load::form::LimitRow::new("failed"));
+    form.limits[1].ends = true;
+    harness.run_steps(3);
+    let expected = "60 iterations per second for 2s, up to 40 users  ·  3 requests in each";
+    harness.get_by_label_contains(expected);
+    harness.get_by_label("At most");
+    screenshot(&mut harness, "load-rate");
+    scroll(&mut harness, 5000.0);
+    screenshot(&mut harness, "load-limits");
+    harness
+}
+
+#[test]
+fn a_rate_and_an_early_end_are_set_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    rated(&path);
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_rate_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    let mut harness = rated(&path);
+    click(&mut harness, "Start test");
+    until(&mut harness, settled);
+    let report = &harness.state().loads.sessions[0].report;
+    let pace = report.pace.unwrap();
+    // The rate grows for one second and stays for another.
+    assert_eq!(pace.planned, 90);
+    assert_eq!(report.settings["abort-if"][0], "failed>1%");
+    assert_eq!(report.limits.len(), 2);
+    harness.get_by_label_contains("60 iterations/s for 2s, at most 40 users");
+    screenshot(&mut harness, "load-rate-done");
+}
+
 #[test]
 fn the_form_becomes_a_command() {
     let directory = tempfile::tempdir().unwrap();
@@ -557,7 +658,7 @@ fn the_form_becomes_a_command() {
     let mut harness = testing(&path);
     load(&mut harness, LoadCommand::SetUp(at(&[0, 1])));
     let form = form(&mut harness);
-    form.staged = true;
+    form.amount = crate::load::form::Amount::Stages;
     form.keep_user = true;
     form.advanced = true;
     harness.run_steps(3);

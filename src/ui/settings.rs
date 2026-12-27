@@ -153,13 +153,25 @@ pub(super) fn heading(ui: &mut Ui, text: &str) {
 }
 
 pub(super) fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) {
+    let label = |ui: &mut Ui| {
+        ui.label(RichText::new(label).color(colors().dim));
+    };
+    row_with(ui, label, content);
+}
+
+/// A row that begins with more than a text.
+pub(super) fn row_with<R>(
+    ui: &mut Ui,
+    label: impl FnOnce(&mut Ui),
+    content: impl FnOnce(&mut Ui) -> R,
+) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(LABEL_WIDTH, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_width(LABEL_WIDTH);
-                ui.label(RichText::new(label).color(colors().dim));
+                label(ui);
             },
         );
         content(ui);

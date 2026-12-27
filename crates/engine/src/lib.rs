@@ -32,7 +32,8 @@ pub use cookies::{CookieJar, StoredCookie};
 pub use data::{DataError, parse_data};
 pub use dynamic::NAMES as DYNAMIC_VARIABLES;
 pub use load::{
-    Keep, LoadError, LoadOptions, LoadProgress, LoadResult, Point, Profile, Stage, load, load_steps,
+    Keep, LATE, LoadError, LoadOptions, LoadProgress, LoadResult, Pace, Point, Profile, Stage,
+    load, load_steps,
 };
 pub use load_stats::{FailedRequest, Reason, ReasonKind, RequestStats, TestStats, Times};
 pub use oauth2::{Token, TokenError, Tokens, request_token};

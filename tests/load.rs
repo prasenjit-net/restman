@@ -175,6 +175,11 @@ fn the_exit_code_tells_whether_it_passed() {
             1,
             "cannot connect to",
         ),
+        (
+            &["--rate", "5", "--folder", "Busy"],
+            0,
+            "5 iterations/s, 4 iterations, at most 100 users",
+        ),
     ]);
 }
 
@@ -205,7 +210,106 @@ fn impossible_tests_do_not_start() {
         (&["--stage", "5s"], 2, "expected TIME:USERS"),
         (&["--stage", "5s:1001"], 2, "at most 1000 users"),
         (&["--users", "1001"], 2, "1001 is not in 1..=1000"),
+        (&["--rate", "5/d"], 2, "\"/d\" is not a unit"),
+        (&["--rate", "1001/s"], 2, "at most 1000 iterations a second"),
+        (
+            &["--rate", "5/s", "--delay-iteration", "1s"],
+            2,
+            "cannot be used with",
+        ),
+        (&["--abort-if", "p95[Nope]>1s"], 2, "not part of the test"),
+        (&["--html", "missing/result.html"], 2, "cannot write"),
     ]);
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_rate_starts_iterations_in_time() {
+    let server = server();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(path, "shop.json", &shop());
+    let base = format!("base={}", server.url());
+    let common = ["shop.json", "--env-var", &base, "--folder", "Slow"];
+    let more = [
+        "--rate",
+        "40/s",
+        "--duration",
+        "1s",
+        "--report",
+        "result.json",
+        "--html",
+        "result.html",
+    ];
+    let output = restman(path, &[&common[..], &more].concat());
+    let shown = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    let expected = "Shop · 40 iterations/s for 1s, at most 100 users · 127.0.0.1:";
+    assert!(shown.contains(expected), "{shown}");
+    assert!(shown.contains(" of 40 started, "), "{shown}");
+    let report = report(path);
+    assert_eq!(report["pace"]["planned"], 40);
+    assert_eq!(report["pace"]["started"], report["total"]["count"]);
+    let page = fs::read_to_string(path.join("result.html")).unwrap();
+    assert!(page.starts_with("<!DOCTYPE html>") && page.ends_with("</html>\n"));
+    for expected in ["Shop <span class=\"badge good\">Passed", "40 iterations/s"] {
+        assert!(page.contains(expected), "{expected}");
+    }
+
+    // One user cannot start 100 requests of 50 ms in a second.
+    let more = ["--rate", "100/s", "--duration", "1s", "--users", "1"];
+    let output = restman(path, &[&common[..], &more].concat());
+    let shown = text(&output.stdout);
+    let expected = "The rate was not kept with at most 1 user: ";
+    assert!(shown.contains(expected), "{shown}");
+    // Nothing failed, after all.
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_hopeless_test_ends_early() {
+    let server = server();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(path, "shop.json", &shop());
+    let base = format!("base={}", server.url());
+    let started = Instant::now();
+    let args = [
+        "shop.json",
+        "--env-var",
+        &base,
+        "--folder",
+        "Slow",
+        "--duration",
+        "5m",
+        "--users",
+        "2",
+        "--abort-if",
+        "p50>20ms",
+        "--fail-if",
+        "failed>1%",
+        "--report",
+        "result.json",
+    ];
+    let output = restman(path, &args);
+    let shown = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(started.elapsed() < Duration::from_secs(60));
+    for expected in [
+        "ok      failed>1%",
+        "broken  p50>20ms",
+        "Failed, ended early: 1 limit",
+    ] {
+        assert!(shown.contains(expected), "{expected}\n{shown}");
+    }
+    let report = report(path);
+    assert_eq!(report["aborted"], "p50>20ms");
+    assert_eq!(
+        (&report["stopped"], &report["passed"]),
+        (&json!(false), &json!(false))
+    );
+    assert!(report["seconds"].as_f64().unwrap() >= 4.5);
 }
 
 /// Starts a test that would go on for minutes.

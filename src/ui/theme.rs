@@ -138,6 +138,11 @@ pub(crate) fn colors() -> &'static Palette {
     if is_light() { &LIGHT } else { &DARK }
 }
 
+/// The colors of the app, for a page outside of it.
+pub(crate) fn palette(light: bool) -> &'static Palette {
+    if light { &LIGHT } else { &DARK }
+}
+
 pub(crate) fn is_light() -> bool {
     CURRENT.get().light
 }
