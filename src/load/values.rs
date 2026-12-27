@@ -2,6 +2,9 @@
 use restman_engine::Stage;
 use std::{ops::RangeInclusive, time::Duration};
 
+/// More would test this computer rather than the server, and may harm both.
+pub(crate) const MOST_USERS: usize = 1000;
+
 /// A length of time such as `500ms`, `45s`, `1.5m` or `1h30m`.
 pub(crate) fn duration(text: &str) -> Result<Duration, String> {
     let mut total = Duration::ZERO;
@@ -57,8 +60,8 @@ pub(crate) fn stage(text: &str) -> Result<Stage, String> {
     Ok(Stage {
         duration: duration(time)?,
         users: match users.trim().parse() {
-            Ok(users @ 0..=10_000) => users,
-            Ok(_) => return Err("there can be at most 10000 users".into()),
+            Ok(users @ 0..=MOST_USERS) => users,
+            Ok(_) => return Err(format!("there can be at most {MOST_USERS} users")),
             Err(_) => return Err(expected()),
         },
     })
@@ -119,7 +122,7 @@ mod tests {
         };
         assert_eq!(stage("1m:50"), Ok(expected));
         assert_eq!(stage("1m: 50"), Ok(expected));
-        assert!(stage("50").is_err() && stage("1m:").is_err() && stage("1m:10001").is_err());
+        assert!(stage("50").is_err() && stage("1m:").is_err() && stage("1m:1001").is_err());
         let seconds = Duration::from_secs;
         assert_eq!(pause("1s-5s"), Ok(Pause(seconds(1)..=seconds(5))));
         assert_eq!(pause("2s"), Ok(Pause(seconds(2)..=seconds(2))));

@@ -70,7 +70,8 @@ fail-if:
   - failed>1%
 ```
 
-`restman load --help` lists everything. Only test servers you are allowed to.
+`restman load --help` lists everything. A test has at most 1,000 users. Only test
+servers you are allowed to.
 
 ## In the app
 
