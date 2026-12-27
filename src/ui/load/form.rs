@@ -302,63 +302,9 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
         widgets::segmented(ui, &mut form.amount, &kinds);
     });
     if form.amount == Amount::Stages {
-        let mut remove = None;
-        let last = form.stages.len();
-        for (index, stage) in form.stages.iter_mut().enumerate() {
-            ui.push_id(index, |ui| {
-                row(ui, if index == 0 { "Stages" } else { "" }, |ui| {
-                    ui.label("Within");
-                    let label = format!("Time of stage {}", index + 1);
-                    time(ui, &label, &mut stage.time, "1m");
-                    ui.label("go to");
-                    let users = DragValue::new(&mut stage.users).range(0..=10_000);
-                    number(ui, &format!("Users of stage {}", index + 1), users);
-                    ui.label(if stage.users == 1 { "user" } else { "users" });
-                    if last > 1 && widgets::close_button(ui, "Remove stage").clicked() {
-                        remove = Some(index);
-                    }
-                });
-            });
-        }
-        if let Some(index) = remove {
-            form.stages.remove(index);
-        }
-        row(ui, "", |ui| {
-            if ui.button("Add stage").clicked() {
-                let users = form.stages.last().map_or(10, |stage| stage.users);
-                form.stages.push(StageRow::new("1m", users));
-            }
-        });
+        stages(ui, form);
     } else {
-        if form.amount == Amount::Rate {
-            row(ui, "Rate", |ui| {
-                let valid = form.rate.contains("${") || rate(&form.rate).is_ok();
-                text(ui, "Rate", &mut form.rate, "20/s", valid);
-                ui.weak("iterations to start, such as 20/s or 90/m, however slow the server is");
-            });
-            row(ui, "At most", |ui| {
-                let users = DragValue::new(&mut form.most_users).range(1..=10_000);
-                number(ui, "Most users", users);
-                ui.weak("users at once; if all are busy, iterations start late");
-            });
-        } else {
-            row(ui, "", |ui| {
-                let users = DragValue::new(&mut form.users).range(1..=10_000);
-                number(ui, "Number of users", users);
-                ui.weak("at once, each going through the requests again and again");
-            });
-        }
-        row(ui, "Duration", |ui| {
-            time(ui, "Duration", &mut form.duration, "none");
-            ui.weak("such as 90s, 5m or 1h30m");
-        });
-        row(ui, "Ramp up", |ui| {
-            time(ui, "Ramp up", &mut form.ramp_up, "0s");
-            ui.add_space(10.0);
-            ui.label("Ramp down");
-            time(ui, "Ramp down", &mut form.ramp_down, "0s");
-            ui.weak("within the duration");
-        });
+        steady(ui, form);
     }
     row(ui, "Iterations", |ui| {
         let number = form.iterations.trim();
@@ -372,40 +318,110 @@ fn load(ui: &mut Ui, form: &mut Form, checked: Option<&Checked>) {
         }
         ui.weak("The test ends at whichever limit comes first");
     });
-    if let Some((checked, end)) =
-        checked.and_then(|checked| Some((checked, checked.shape.users.duration()?)))
-    {
-        ui.add_space(6.0);
-        let (name, profile) = match &checked.shape.rate {
-            Some(rate) => ("Iterations per second", rate),
-            None => ("Users", &checked.shape.users),
-        };
-        let points = profile.points();
-        let times: Vec<_> = points.iter().map(|(at, _)| at.as_secs_f64()).collect();
-        let load = [Series {
-            name,
-            color: colors().accent,
-            look: Look::Area,
-            values: points.iter().map(|(_, users)| Some(*users)).collect(),
-        }];
-        let sketch = Chart {
-            name: "Load over time",
-            height: 104.0,
-            times: &times,
-            end: end.as_secs_f64(),
-            series: &load,
-            label: |value, _| chart::amount(value),
-            sides: (0.0, 0.0),
-        };
-        sketch.show(ui, &mut None, |ui, index| {
-            let value = points[index].1;
-            let value = match checked.shape.rate {
-                Some(_) => format!("{} iterations per second", chart::amount(value)),
-                None => count(value as u64, "user"),
-            };
-            ui.label(format!("{value} at {}", chart::clock(times[index])));
+    if let Some(checked) = checked {
+        sketch(ui, checked);
+    }
+}
+
+/// How many users there are when.
+fn stages(ui: &mut Ui, form: &mut Form) {
+    let mut remove = None;
+    let last = form.stages.len();
+    for (index, stage) in form.stages.iter_mut().enumerate() {
+        ui.push_id(index, |ui| {
+            row(ui, if index == 0 { "Stages" } else { "" }, |ui| {
+                ui.label("Within");
+                let label = format!("Time of stage {}", index + 1);
+                time(ui, &label, &mut stage.time, "1m");
+                ui.label("go to");
+                let users = DragValue::new(&mut stage.users).range(0..=10_000);
+                number(ui, &format!("Users of stage {}", index + 1), users);
+                ui.label(if stage.users == 1 { "user" } else { "users" });
+                if last > 1 && widgets::close_button(ui, "Remove stage").clicked() {
+                    remove = Some(index);
+                }
+            });
         });
     }
+    if let Some(index) = remove {
+        form.stages.remove(index);
+    }
+    row(ui, "", |ui| {
+        if ui.button("Add stage").clicked() {
+            let users = form.stages.last().map_or(10, |stage| stage.users);
+            form.stages.push(StageRow::new("1m", users));
+        }
+    });
+}
+
+/// The same load for the whole test, except for the ramps.
+fn steady(ui: &mut Ui, form: &mut Form) {
+    if form.amount == Amount::Rate {
+        row(ui, "Rate", |ui| {
+            let valid = form.rate.contains("${") || rate(&form.rate).is_ok();
+            text(ui, "Rate", &mut form.rate, "20/s", valid);
+            ui.weak("iterations to start, such as 20/s or 90/m, however slow the server is");
+        });
+        row(ui, "At most", |ui| {
+            let users = DragValue::new(&mut form.most_users).range(1..=10_000);
+            number(ui, "Most users", users);
+            ui.weak("users at once; if all are busy, iterations start late");
+        });
+    } else {
+        row(ui, "", |ui| {
+            let users = DragValue::new(&mut form.users).range(1..=10_000);
+            number(ui, "Number of users", users);
+            ui.weak("at once, each going through the requests again and again");
+        });
+    }
+    row(ui, "Duration", |ui| {
+        time(ui, "Duration", &mut form.duration, "none");
+        ui.weak("such as 90s, 5m or 1h30m");
+    });
+    row(ui, "Ramp up", |ui| {
+        time(ui, "Ramp up", &mut form.ramp_up, "0s");
+        ui.add_space(10.0);
+        ui.label("Ramp down");
+        time(ui, "Ramp down", &mut form.ramp_down, "0s");
+        ui.weak("within the duration");
+    });
+}
+
+/// The load over time, if it is known when the test ends.
+fn sketch(ui: &mut Ui, checked: &Checked) {
+    let Some(end) = checked.shape.users.duration() else {
+        return;
+    };
+    ui.add_space(6.0);
+    let (name, profile) = match &checked.shape.rate {
+        Some(rate) => ("Iterations per second", rate),
+        None => ("Users", &checked.shape.users),
+    };
+    let points = profile.points();
+    let times: Vec<_> = points.iter().map(|(at, _)| at.as_secs_f64()).collect();
+    let load = [Series {
+        name,
+        color: colors().accent,
+        look: Look::Area,
+        values: points.iter().map(|(_, users)| Some(*users)).collect(),
+    }];
+    let sketch = Chart {
+        name: "Load over time",
+        height: 104.0,
+        times: &times,
+        end: end.as_secs_f64(),
+        series: &load,
+        label: |value, _| chart::amount(value),
+        sides: (0.0, 0.0),
+    };
+    sketch.show(ui, &mut None, |ui, index| {
+        let value = points[index].1;
+        let value = match checked.shape.rate {
+            Some(_) => format!("{} iterations per second", chart::amount(value)),
+            None => count(value as u64, "user"),
+        };
+        ui.label(format!("{value} at {}", chart::clock(times[index])));
+    });
 }
 
 fn limits(ui: &mut Ui, form: &mut Form, targets: Option<&Targets>) {

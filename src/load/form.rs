@@ -184,44 +184,13 @@ impl Form {
     /// as they would be anyway.
     pub(crate) fn settings(&self) -> Settings {
         let mut settings = Map::new();
-        let mut set = |name: &str, value: Value| settings.insert(name.to_owned(), value);
         match self.folders.as_slice() {
             [] => {}
-            [one] => drop(set("folder", json!(one))),
-            several => drop(set("folder", json!(several))),
+            [one] => drop(settings.insert("folder".into(), json!(one))),
+            several => drop(settings.insert("folder".into(), json!(several))),
         }
-        if self.amount == Amount::Stages {
-            let stages = self.stages.iter();
-            let stages = stages.map(|stage| json!({stage.time.trim(): stage.users}));
-            set("stage", stages.collect());
-        } else {
-            if self.amount == Amount::Rate {
-                set("rate", self.rate.trim().into());
-                set("users", self.most_users.into());
-            } else {
-                set("users", self.users.into());
-            }
-            for (name, time) in [
-                ("duration", &self.duration),
-                ("ramp-up", &self.ramp_up),
-                ("ramp-down", &self.ramp_down),
-            ] {
-                let time = time.trim();
-                if !time.is_empty() && time != "0s" {
-                    set(name, time.into());
-                }
-            }
-        }
-        let iterations = self.iterations.trim();
-        if !iterations.is_empty() {
-            let name = if self.per_user && self.amount != Amount::Rate {
-                "iterations-per-user"
-            } else {
-                "iteration-count"
-            };
-            let number = iterations.parse::<u64>().ok();
-            set(name, number.map_or_else(|| iterations.into(), Value::from));
-        }
+        settings.extend(self.load_settings());
+        let mut set = |name: &str, value: Value| settings.insert(name.to_owned(), value);
         if let Some(setup) = &self.setup {
             set("setup", setup.as_str().into());
         }
@@ -269,6 +238,45 @@ impl Form {
             }
         }
         settings.extend(self.other.clone());
+        settings
+    }
+
+    /// Those that say how much load there is, and until when.
+    fn load_settings(&self) -> Settings {
+        let mut settings = Map::new();
+        let mut set = |name: &str, value: Value| settings.insert(name.to_owned(), value);
+        if self.amount == Amount::Stages {
+            let stages = self.stages.iter();
+            let stages = stages.map(|stage| json!({stage.time.trim(): stage.users}));
+            set("stage", stages.collect());
+        } else {
+            if self.amount == Amount::Rate {
+                set("rate", self.rate.trim().into());
+                set("users", self.most_users.into());
+            } else {
+                set("users", self.users.into());
+            }
+            for (name, time) in [
+                ("duration", &self.duration),
+                ("ramp-up", &self.ramp_up),
+                ("ramp-down", &self.ramp_down),
+            ] {
+                let time = time.trim();
+                if !time.is_empty() && time != "0s" {
+                    set(name, time.into());
+                }
+            }
+        }
+        let iterations = self.iterations.trim();
+        if !iterations.is_empty() {
+            let name = if self.per_user && self.amount != Amount::Rate {
+                "iterations-per-user"
+            } else {
+                "iteration-count"
+            };
+            let number = iterations.parse::<u64>().ok();
+            set(name, number.map_or_else(|| iterations.into(), Value::from));
+        }
         settings
     }
 
