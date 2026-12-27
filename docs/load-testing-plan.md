@@ -105,7 +105,7 @@ Shared with `restman run`, with the same names: collection, `-e`, `-g`,
 | Option | Default | Meaning |
 | --- | --- | --- |
 | **Load** | | |
-| `-u, --users N` | 10 | Users at once, 1 to 10,000 |
+| `-u, --users N` | 10 | Users at once, 1 to 1,000 |
 | `--duration TIME` | 30s | The whole test, ramps included: `45s`, `5m`, `1h30m` |
 | `-n, --iteration-count N` | | Total for all users together |
 | `--iterations-per-user N` | | Each user stops after this many |
@@ -437,7 +437,8 @@ part, and works.
 - p50 with a test script is within 5 ms of p50 without one.
 - Memory after 10 minutes is within 10% of memory after 1 minute.
 - p95 is within 10% of k6 on the same local server.
-- CI runs a short test with 200 users on macOS, Linux and Windows.
+- A short test with 200 users passes. `make load-tests` runs it with all other
+  tests that put load on a server; CI runs none of them.
 
 Measured: 1,873 requests a second, with p50 53 ms and p95 56 ms. k6 found 1,890,
 53 ms and 55 ms. With 50 users and scripts, memory stayed around 400 MB.

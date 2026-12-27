@@ -62,6 +62,7 @@ fn header(request: &Received, name: &str) -> String {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn users_work_at_the_same_time_and_share_the_iterations() {
     let server = slow();
     let options = LoadOptions {
@@ -89,6 +90,7 @@ fn users_work_at_the_same_time_and_share_the_iterations() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn tests_end_by_time_by_iterations_of_each_user_and_on_request() {
     let server = slow();
     let items = json!([{"name": "a", "request": server.url()}]);
@@ -135,6 +137,7 @@ fn tests_end_by_time_by_iterations_of_each_user_and_on_request() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn requests_that_take_too_long_after_the_end_are_given_up() {
     let server = slow();
     let options = LoadOptions {
@@ -149,6 +152,7 @@ fn requests_that_take_too_long_after_the_end_are_given_up() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn loops_and_skipped_requests_do_not_outlast_the_test() {
     let server = Server::accepting();
     let next = script("test", "pm.execution.setNextRequest('again');");
@@ -163,6 +167,7 @@ fn loops_and_skipped_requests_do_not_outlast_the_test() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn users_come_and_go_as_the_stages_say() {
     let server = slow();
     let stage = |time, users| Stage {
@@ -182,6 +187,7 @@ fn users_come_and_go_as_the_stages_say() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn only_missing_answers_and_scripts_make_a_request_fail() {
     let server = Server::start(|request| match request.target.as_str() {
         "/none" => Reply::none(),
@@ -268,6 +274,7 @@ fn leaky(server: &Server) -> Value {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn iterations_start_clean_unless_users_keep_their_things() {
     let clean = "undefined,-,-,-,-";
     let full = "number,x,x,x,x";
@@ -303,6 +310,7 @@ fn iterations_start_clean_unless_users_keep_their_things() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn a_setup_runs_once_and_everyone_builds_on_it() {
     let server = Server::start(|request| match request.target.as_str() {
         "/login" => Reply::new("200 OK", "secret").header("Set-Cookie", "sid=7; Path=/"),
@@ -354,6 +362,7 @@ fn a_setup_runs_once_and_everyone_builds_on_it() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn data_rows_are_handed_out_in_turn() {
     let server = Server::accepting();
     let item = json!([{"name": "a", "request": {"url": server.url(),
@@ -381,6 +390,7 @@ fn data_rows_are_handed_out_in_turn() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn one_token_is_fetched_for_everyone() {
     let server = Server::start(|request| match request.target.as_str() {
         "/token" => {
@@ -415,6 +425,7 @@ fn one_token_is_fetched_for_everyone() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn busy_scripts_do_not_make_responses_look_slow() {
     let server = Server::accepting();
     let busy = "const end = Date.now() + 40; while (Date.now() < end);";

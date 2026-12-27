@@ -1,7 +1,7 @@
 //! Command-line arguments. Option names follow Newman where it has them.
 use crate::load::{
     Limit,
-    values::{Pause, duration, pause, percent, stage},
+    values::{MOST_USERS, Pause, duration, pause, percent, stage},
 };
 use clap::{Args, Parser, Subcommand};
 use restman_engine::Stage;
@@ -151,9 +151,9 @@ pub(crate) struct LoadArgs {
     #[arg(short, long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Users at once
+    /// Users at once, up to 1000
     #[arg(short, long, value_name = "N", default_value_t = 10, help_heading = LOAD,
-          value_parser = clap::value_parser!(u32).range(1..=10_000))]
+          value_parser = clap::value_parser!(u32).range(1..=MOST_USERS as i64))]
     pub(crate) users: u32,
     /// How long the test takes, ramps included, such as 45s or 1h30m [default:
     /// 30s without a number of iterations]
