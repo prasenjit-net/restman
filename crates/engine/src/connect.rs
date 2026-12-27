@@ -3,7 +3,13 @@ use crate::{
     ClientCertificate, ClientOptions, HttpVersion, SendError, Timings,
     certificate::read_certificates, proxy::Proxy,
 };
-use std::{collections::HashMap, io, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
@@ -22,10 +28,10 @@ pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 
 /// TLS settings, built on first use because reading the system's certificates
-/// takes a while.
-#[derive(Default)]
+/// takes a while. Copies share them, so they must go with the same options.
+#[derive(Clone, Default)]
 pub(crate) struct Tls {
-    configs: HashMap<TlsKey, Arc<ClientConfig>>,
+    configs: Arc<Mutex<HashMap<TlsKey, Arc<ClientConfig>>>>,
 }
 
 /// What tells one configuration from another.
@@ -39,7 +45,7 @@ struct TlsKey {
 
 impl Tls {
     fn connector(
-        &mut self,
+        &self,
         url: &url::Url,
         verify: bool,
         version: HttpVersion,
@@ -53,14 +59,15 @@ impl Tls {
                 .iter()
                 .position(|certificate| certificate.applies_to(url)),
         };
-        if let Some(config) = self.configs.get(&key) {
+        let mut configs = self.configs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(config) = configs.get(&key) {
             return Ok(config.clone().into());
         }
         let certificate = key.certificate.map(|index| &certificates[index]);
         let config = config(verify, version, certificate, options.extra_roots.as_ref())
             .map_err(SendError::Certificate)?;
         let config = Arc::new(config);
-        self.configs.insert(key, config.clone());
+        configs.insert(key, config.clone());
         Ok(config.into())
     }
 }
@@ -121,7 +128,7 @@ pub(crate) async fn open(
     verify: bool,
     version: HttpVersion,
     options: &ClientOptions,
-    tls: &mut Tls,
+    tls: &Tls,
     timings: &mut Timings,
 ) -> Result<Connection, SendError> {
     let host = url.host_str().unwrap_or_default();

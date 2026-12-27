@@ -4,6 +4,9 @@
 (function (native) {
   'use strict';
   const { parse, stringify } = JSON;
+  // Postman's bundle removes both names.
+  const root = globalThis;
+  const { ownKeys, getOwnPropertyDescriptor, defineProperty, deleteProperty } = Reflect;
   const define = (name, value) => Object.defineProperty(globalThis, name, {
     value, configurable: true, writable: true, enumerable: false,
   });
@@ -272,7 +275,33 @@
   define('URLSearchParams', URLSearchParams);
   define('URL', URL);
 
+  // Assigning to an undeclared name creates a global that later scripts see.
+  // Each user of a shared engine gets their own.
+  let own;
+  let user = 0;
+  const away = new Map();
+  const switchUser = next => {
+    own ??= new Set(ownKeys(root));
+    if (next === user && user) return;
+    const taken = [];
+    for (const name of ownKeys(root)) {
+      if (own.has(name)) continue;
+      const property = getOwnPropertyDescriptor(root, name);
+      if (deleteProperty(root, name)) taken.push([name, property]);
+    }
+    if (user && taken.length) away.set(user, taken);
+    for (const [name, property] of away.get(next) ?? []) defineProperty(root, name, property);
+    away.delete(next);
+    user = next;
+  };
+  const forget = gone => {
+    if (gone === user) switchUser(0);
+    away.delete(gone);
+  };
+
   return [
+    forget,
+    switchUser,
     message => { const [name, ...args] = parse(message); run(name, args); },
     id => {
       const timer = callbacks.get(id);

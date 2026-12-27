@@ -247,7 +247,7 @@ async fn perform(
                     exchange: Exchange::default(),
                 });
             }
-            Event::RequestFinished => {
+            Event::RequestFinished { .. } => {
                 if let Some(mut execution) = current.take() {
                     if !execution.failed() && !fits(&mut kept, &execution.exchange) {
                         execution.exchange.drop_body();

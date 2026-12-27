@@ -1,12 +1,12 @@
 //! `restman run`: a collection run printed to the terminal.
 use crate::{
-    cli::{Reporter, RunArgs, Version},
+    cli::{NetworkArgs, Reporter, RunArgs, SourceArgs, Version},
     report::Report,
 };
-use restman_collection::{Document, Environment, EnvironmentValue};
+use restman_collection::{Collection, Document, Environment, EnvironmentValue};
 use restman_engine::{
-    ClientCertificate, ClientOptions, Event, HttpVersion, ProxySettings, RunOptions, Scope,
-    Summary, Variables, parse_data, run as run_engine,
+    ClientCertificate, ClientOptions, Event, HttpVersion, ProxySettings, Response, RunOptions,
+    Scope, Summary, Variables, parse_data, run as run_engine,
 };
 use serde_json::Value;
 use std::{
@@ -32,52 +32,15 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
     let collection = restman_store::load_collection(&args.collection)
         .map_err(|error| error.to_string())?
         .content;
-    let environment = load(args.environment.as_deref())?;
-    let globals = load(args.globals.as_deref())?;
-    let mut variables = Variables {
-        environment: scope(&environment, &args.env_var),
-        environment_name: environment.content.name.clone(),
-        globals: scope(&globals, &args.global_var),
-        collection: Variables::collection_scope(&collection.variable),
-        ..Variables::default()
-    };
-    let data = match &args.iteration_data {
-        None => Vec::new(),
-        Some(path) => fs::read_to_string(path)
-            .map_err(|error| error.to_string())
-            .and_then(|text| parse_data(&text).map_err(|error| error.to_string()))
-            .map_err(|error| format!("cannot use {}: {error}", path.display()))?,
-    };
+    let source = &args.source;
+    let environment = load(source.environment.as_deref())?;
+    let globals = load(source.globals.as_deref())?;
+    let mut variables = variables(&collection, &environment, &globals, source);
     let options = RunOptions {
-        client: ClientOptions {
-            follow_redirects: !args.ignore_redirects,
-            verify_certificates: !args.insecure,
-            timeout: args.timeout_request.map(Duration::from_millis),
-            http_version: match args.http_version {
-                Version::Http1 => HttpVersion::Http1,
-                Version::Auto => HttpVersion::Auto,
-                Version::Http2 => HttpVersion::Http2,
-            },
-            proxy: match (ProxySettings::from_env(), &args.proxy) {
-                (env, None) => env,
-                (env, Some(address)) => ProxySettings::single(address, &env.bypass),
-            },
-            certificates: certificates(args)?,
-            extra_roots: args.ssl_extra_ca_certs.clone(),
-            ..ClientOptions::default()
-        },
+        client: client_options(&args.network, args.timeout_request)?,
         iterations: args.iteration_count,
-        data,
-        folders: args.folder.clone(),
         bail: args.bail,
-        delay: Duration::from_millis(args.delay_request),
-        script_timeout: (args.timeout_script > 0)
-            .then(|| Duration::from_millis(args.timeout_script)),
-        working_dir: args
-            .working_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".")),
-        ..RunOptions::default()
+        ..run_options(source)?
     };
 
     let mut printer = args
@@ -129,8 +92,68 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
     Ok(summary)
 }
 
+pub(crate) fn variables(
+    collection: &Collection,
+    environment: &Document<Environment>,
+    globals: &Document<Environment>,
+    source: &SourceArgs,
+) -> Variables {
+    Variables {
+        environment: scope(environment, &source.env_var),
+        environment_name: environment.content.name.clone(),
+        globals: scope(globals, &source.global_var),
+        collection: Variables::collection_scope(&collection.variable),
+        ..Variables::default()
+    }
+}
+
+pub(crate) fn run_options(source: &SourceArgs) -> Result<RunOptions, String> {
+    let data = match &source.iteration_data {
+        None => Vec::new(),
+        Some(path) => fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| parse_data(&text).map_err(|error| error.to_string()))
+            .map_err(|error| format!("cannot use {}: {error}", path.display()))?,
+    };
+    Ok(RunOptions {
+        data,
+        folders: source.folder.clone(),
+        delay: Duration::from_millis(source.delay_request),
+        script_timeout: (source.timeout_script > 0)
+            .then(|| Duration::from_millis(source.timeout_script)),
+        working_dir: source
+            .working_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(".")),
+        ..RunOptions::default()
+    })
+}
+
+pub(crate) fn client_options(
+    args: &NetworkArgs,
+    timeout: Option<u64>,
+) -> Result<ClientOptions, String> {
+    Ok(ClientOptions {
+        follow_redirects: !args.ignore_redirects,
+        verify_certificates: !args.insecure,
+        timeout: timeout.map(Duration::from_millis),
+        http_version: match args.http_version {
+            Version::Http1 => HttpVersion::Http1,
+            Version::Auto => HttpVersion::Auto,
+            Version::Http2 => HttpVersion::Http2,
+        },
+        proxy: match (ProxySettings::from_env(), &args.proxy) {
+            (env, None) => env,
+            (env, Some(address)) => ProxySettings::single(address, &env.bypass),
+        },
+        certificates: certificates(args)?,
+        extra_roots: args.ssl_extra_ca_certs.clone(),
+        ..ClientOptions::default()
+    })
+}
+
 /// Those of the list come first, as in Newman.
-fn certificates(args: &RunArgs) -> Result<Vec<ClientCertificate>, String> {
+fn certificates(args: &NetworkArgs) -> Result<Vec<ClientCertificate>, String> {
     let mut certificates = Vec::new();
     if let Some(path) = &args.ssl_client_cert_list {
         let failed = |error: String| format!("cannot use {}: {error}", path.display());
@@ -166,7 +189,7 @@ fn certificates(args: &RunArgs) -> Result<Vec<ClientCertificate>, String> {
     Ok(certificates)
 }
 
-fn load(path: Option<&Path>) -> Result<Document<Environment>, String> {
+pub(crate) fn load(path: Option<&Path>) -> Result<Document<Environment>, String> {
     match path {
         Some(path) => restman_store::load_environment(path).map_err(|error| error.to_string()),
         None => Ok(Document::new(Environment::default())),
@@ -201,7 +224,7 @@ fn with_values(mut document: Document<Environment>, scope: &Scope) -> Document<E
     document
 }
 
-struct Printer {
+pub(crate) struct Printer {
     out: io::Stdout,
     color: bool,
     verbose: bool,
@@ -211,14 +234,14 @@ struct Printer {
     failures: Vec<String>,
 }
 
-const BOLD: &str = "1";
-const DIM: &str = "2";
-const RED: &str = "31";
-const GREEN: &str = "32";
-const YELLOW: &str = "33";
+pub(crate) const BOLD: &str = "1";
+pub(crate) const DIM: &str = "2";
+pub(crate) const RED: &str = "31";
+pub(crate) const GREEN: &str = "32";
+pub(crate) const YELLOW: &str = "33";
 
 impl Printer {
-    fn new(verbose: bool) -> Self {
+    pub(crate) fn new(verbose: bool) -> Self {
         let out = io::stdout();
         let color = out.is_terminal() && std::env::var_os("NO_COLOR").is_none();
         Self {
@@ -232,11 +255,11 @@ impl Printer {
     }
 
     /// A closed pipe (`restman run … | head`) must not end the run in a panic.
-    fn line(&mut self, text: &str) {
+    pub(crate) fn line(&mut self, text: &str) {
         let _ = writeln!(self.out, "{text}");
     }
 
-    fn paint(&self, style: &str, text: &str) -> String {
+    pub(crate) fn paint(&self, style: &str, text: &str) -> String {
         if self.color {
             format!("\x1b[{style}m{text}\x1b[0m")
         } else {
@@ -244,12 +267,12 @@ impl Printer {
         }
     }
 
-    fn title(&mut self, name: &str) {
+    pub(crate) fn title(&mut self, name: &str) {
         let name = self.paint(BOLD, name);
         self.line(&name);
     }
 
-    fn event(&mut self, event: &Event) {
+    pub(crate) fn event(&mut self, event: &Event) {
         match event {
             Event::IterationStarted { number, of } => {
                 self.folders.clear();
@@ -277,34 +300,7 @@ impl Printer {
                     self.line(&format!("  {text}"));
                 }
             }
-            Event::Received { response } => {
-                let style = match response.status {
-                    ..300 => GREEN,
-                    300..400 => YELLOW,
-                    _ => RED,
-                };
-                let status = format!("{} {}", response.status, response.reason);
-                let status = self.paint(style, status.trim_end());
-                let mut details = format!(
-                    "{}, {}",
-                    bytes(response.transferred),
-                    millis(response.timings.total)
-                );
-                match response.redirects.len() {
-                    0 => {}
-                    1 => details.push_str(", 1 redirect"),
-                    count => details.push_str(&format!(", {count} redirects")),
-                }
-                let details = self.paint(DIM, &details);
-                self.line(&format!("  {status}  {details}"));
-                if self.verbose && !response.body.is_empty() {
-                    let body = match std::str::from_utf8(&response.body) {
-                        Ok(text) => text.trim_end().to_owned(),
-                        Err(_) => format!("({} of binary data)", bytes(response.body.len())),
-                    };
-                    self.line(&body);
-                }
-            }
+            Event::Received { response } => self.response(response),
             Event::Failed { failure } => self.failure("request failed", &failure.to_string()),
             Event::ScriptFailed { listen, failure } => {
                 self.failure(&format!("{listen} script failed"), &failure.to_string());
@@ -353,7 +349,36 @@ impl Printer {
                 let text = self.paint(DIM, "sent again with Digest credentials");
                 self.line(&format!("  {text}"));
             }
-            Event::RequestFinished => {}
+            Event::RequestFinished { .. } => {}
+        }
+    }
+
+    fn response(&mut self, response: &Response) {
+        let style = match response.status {
+            ..300 => GREEN,
+            300..400 => YELLOW,
+            _ => RED,
+        };
+        let status = format!("{} {}", response.status, response.reason);
+        let status = self.paint(style, status.trim_end());
+        let mut details = format!(
+            "{}, {}",
+            bytes(response.transferred),
+            millis(response.timings.total)
+        );
+        match response.redirects.len() {
+            0 => {}
+            1 => details.push_str(", 1 redirect"),
+            count => details.push_str(&format!(", {count} redirects")),
+        }
+        let details = self.paint(DIM, &details);
+        self.line(&format!("  {status}  {details}"));
+        if self.verbose && !response.body.is_empty() {
+            let body = match std::str::from_utf8(&response.body) {
+                Ok(text) => text.trim_end().to_owned(),
+                Err(_) => format!("({} of binary data)", bytes(response.body.len())),
+            };
+            self.line(&body);
         }
     }
 
@@ -412,7 +437,7 @@ impl Printer {
     }
 }
 
-fn bytes(count: usize) -> String {
+pub(crate) fn bytes(count: usize) -> String {
     if count < 1_000 {
         format!("{count} B")
     } else if count < 1_000_000 {

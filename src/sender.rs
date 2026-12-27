@@ -206,7 +206,7 @@ impl Exchange {
 
     pub(crate) fn event(&mut self, event: &Event) {
         match event {
-            Event::Sending { request } | Event::Answering { request } => {
+            Event::Sending { request } | Event::Answering { request, .. } => {
                 self.request = Some((*request).clone())
             }
             Event::Received { response } => {
@@ -238,7 +238,7 @@ impl Exchange {
             }
             Event::IterationStarted { .. }
             | Event::RequestStarted { .. }
-            | Event::RequestFinished => {}
+            | Event::RequestFinished { .. } => {}
         }
     }
 

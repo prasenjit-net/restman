@@ -268,3 +268,52 @@ async fn scripts_cannot_reach_the_host() {
     );
     println!("{}", host.console[0]);
 }
+
+#[tokio::test]
+async fn users_of_one_engine_do_not_see_each_others_globals() {
+    let mut host = Recorder::default();
+    let mut sandbox = Sandbox::new().unwrap();
+    for (user, source) in [
+        (1, "count = 1; helper = () => `helped ${count}`;"),
+        (2, "console.log(typeof count, typeof helper); count = 20;"),
+        (1, "count += 1; console.log(helper());"),
+        (
+            2,
+            "console.log(count); let own = 1; pm.sendRequest('http://h.test');",
+        ),
+        (0, "console.log(typeof count, typeof own); count = 5;"),
+        (3, "console.log(typeof count);"),
+        (0, "console.log(typeof count);"),
+        (
+            1,
+            "console.log(helper(), typeof _, typeof pm, typeof require('lodash').map);",
+        ),
+        (2, "console.log(count);"),
+    ] {
+        sandbox.switch_user(user);
+        let outcome = sandbox.execute(&script("test", source), &mut host).await;
+        let failures = outcome.unwrap().failures;
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+    assert_eq!(
+        host.console,
+        [
+            "log: undefined undefined",
+            "log: helped 2",
+            "log: 20",
+            "log: undefined undefined",
+            "log: undefined",
+            "log: undefined",
+            "log: helped 2 function object function",
+            "log: 20",
+        ]
+    );
+    host.console.clear();
+    for user in [1, 2] {
+        sandbox.forget_user(user);
+        sandbox.switch_user(user);
+        let source = script("test", "console.log(typeof count);");
+        sandbox.execute(&source, &mut host).await.unwrap();
+    }
+    assert_eq!(host.console, ["log: undefined", "log: undefined"]);
+}

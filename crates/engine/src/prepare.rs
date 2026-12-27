@@ -225,6 +225,21 @@ fn is_disabled(step: &Step, lower_case_name: &str) -> bool {
         .any(|name| name == lower_case_name)
 }
 
+/// The host a request goes to, with its port if it is unusual. None while
+/// variables in it have no value.
+pub fn host(step: &Step, variables: &Variables) -> Option<String> {
+    let url = match &step.item.request {
+        RequestSpec::Url(url) => url.clone(),
+        RequestSpec::Full(request) => request.url.as_ref()?.request_text(),
+    };
+    let url = parse_url(variables.resolve(url.trim()).trim()).ok()?;
+    let host = url.host_str()?;
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.into(),
+    })
+}
+
 pub(crate) fn parse_url(text: &str) -> Result<url::Url, PrepareError> {
     if text.is_empty() {
         return Err(PrepareError::NoUrl);

@@ -29,6 +29,11 @@ pub struct StoredCookie {
 }
 
 impl CookieJar {
+    /// A jar of its own that starts with the same cookies.
+    pub fn separate(&self) -> Self {
+        Self(Arc::new(Mutex::new(self.lock().clone())))
+    }
+
     pub(crate) fn lock(&self) -> MutexGuard<'_, CookieStore> {
         // A panic elsewhere leaves the store itself usable.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
