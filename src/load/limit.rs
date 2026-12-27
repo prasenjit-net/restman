@@ -36,24 +36,48 @@ impl fmt::Display for Limit {
     }
 }
 
+/// A limit taken apart, but not understood yet.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Parts<'a> {
+    pub(crate) metric: &'a str,
+    pub(crate) request: Option<&'a str>,
+    pub(crate) above: bool,
+    pub(crate) value: &'a str,
+}
+
+pub(crate) fn split(text: &str) -> Result<Parts<'_>, String> {
+    // A name may hold anything, so the operator is looked for behind it.
+    let named = text.rfind(']').unwrap_or_default();
+    let at = text[named..]
+        .find(['<', '>'])
+        .ok_or("expected a limit such as p95>500ms or failed>1%")?
+        + named;
+    let (left, value) = (text[..at].trim(), text[at + 1..].trim());
+    let (metric, request) = match left.split_once('[') {
+        Some((metric, name)) => {
+            let name = name.strip_suffix(']').ok_or("a ] is missing")?;
+            (metric.trim(), Some(name.trim()))
+        }
+        None => (left, None),
+    };
+    Ok(Parts {
+        metric,
+        request,
+        above: text[at..].starts_with('>'),
+        value,
+    })
+}
+
 impl FromStr for Limit {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        // A name may hold anything, so the operator is looked for behind it.
-        let named = text.rfind(']').unwrap_or_default();
-        let at = text[named..]
-            .find(['<', '>'])
-            .ok_or("expected a limit such as p95>500ms or failed>1%")?
-            + named;
-        let (left, value) = (text[..at].trim(), text[at + 1..].trim());
-        let (metric, request) = match left.split_once('[') {
-            Some((metric, name)) => {
-                let name = name.strip_suffix(']').ok_or("a ] is missing")?;
-                (metric.trim(), Some(name.trim().to_owned()))
-            }
-            None => (left, None),
-        };
+        let Parts {
+            metric,
+            request,
+            above,
+            value,
+        } = split(text)?;
         let metric = match metric {
             "avg" => Metric::Average,
             "max" => Metric::Max,
@@ -88,8 +112,8 @@ impl FromStr for Limit {
         Ok(Self {
             text: text.trim().into(),
             metric,
-            request,
-            above: text[at..].starts_with('>'),
+            request: request.map(str::to_owned),
+            above,
             value,
             share,
         })

@@ -10,6 +10,7 @@ use base64::{
     prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
 };
 use restman_collection::{Auth, display_value};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::{
     collections::HashMap,
@@ -103,6 +104,54 @@ impl Tokens {
         }
         let token = self.get(auth, variables)?;
         (!token.is_expired()).then(|| with_token(auth, token.access))
+    }
+}
+
+/// A token on its way to another process, where an [`Instant`] means nothing.
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    key: String,
+    access: String,
+    refresh: Option<String>,
+    /// From now on.
+    expires: Option<Duration>,
+}
+
+impl Serialize for Tokens {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let now = Instant::now();
+        serializer.collect_seq(self.lock().iter().map(|(key, token)| Sent {
+            key: key.clone(),
+            access: token.access.clone(),
+            refresh: token.refresh.clone(),
+            expires: token.expires.map(|at| at.saturating_duration_since(now)),
+        }))
+    }
+}
+
+impl<'de> Deserialize<'de> for Tokens {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let now = Instant::now();
+        let sent = Vec::<Sent>::deserialize(deserializer)?;
+        let received = sent.into_iter().map(|token| {
+            let expires = token.expires.and_then(|left| now.checked_add(left));
+            let Sent {
+                key,
+                access,
+                refresh,
+                ..
+            } = token;
+            let token = Token {
+                access,
+                refresh,
+                expires,
+            };
+            (key, token)
+        });
+        Ok(Self {
+            received: Arc::new(Mutex::new(received.collect())),
+            ..Self::default()
+        })
     }
 }
 
@@ -553,4 +602,34 @@ async fn visit(
     let _ = stream.get_mut().write_all(answer.as_bytes()).await;
     let _ = stream.get_mut().shutdown().await;
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_reach_another_process() {
+        let tokens = Tokens::default();
+        let expires = Some(Instant::now() + Duration::from_secs(3600));
+        for (key, expires) in [("a", expires), ("b", None)] {
+            let token = Token {
+                access: format!("token {key}"),
+                refresh: expires.map(|_| "again".into()),
+                expires,
+            };
+            tokens.lock().insert(key.into(), token);
+        }
+        let text = serde_json::to_string(&tokens).unwrap();
+        let received: Tokens = serde_json::from_str(&text).unwrap();
+        let received = received.lock();
+        let (a, b) = (&received["a"], &received["b"]);
+        assert_eq!(
+            (a.access.as_str(), b.access.as_str()),
+            ("token a", "token b")
+        );
+        assert_eq!((a.refresh.as_deref(), b.expires), (Some("again"), None));
+        let left = a.expires.unwrap() - Instant::now();
+        assert!((3590..=3600).contains(&left.as_secs()), "{left:?}");
+    }
 }

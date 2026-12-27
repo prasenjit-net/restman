@@ -4,7 +4,7 @@ use super::{
     values::duration_text,
 };
 use restman_engine::{LoadProgress, LoadResult, Point, ReasonKind, RequestStats};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -71,6 +71,7 @@ pub(crate) struct Request {
     pub(crate) per_second: f64,
     /// Bytes.
     pub(crate) received: u64,
+    #[serde(deserialize_with = "by_number")]
     pub(crate) statuses: BTreeMap<u16, u64>,
     pub(crate) average: f64,
     pub(crate) max: f64,
@@ -95,6 +96,17 @@ pub(crate) struct Request {
     pub(crate) reasons: Vec<Reason>,
     #[serde(default)]
     pub(crate) failures: Vec<Failure>,
+}
+
+/// The names in a JSON object are texts. Where a report is part of a message,
+/// they are not taken for numbers by themselves.
+fn by_number<'de, D: Deserializer<'de>>(input: D) -> Result<BTreeMap<u16, u64>, D::Error> {
+    let counts = BTreeMap::<String, u64>::deserialize(input)?;
+    let counts = counts.into_iter().map(|(status, count)| {
+        let status = status.parse().map_err(D::Error::custom)?;
+        Ok((status, count))
+    });
+    counts.collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -343,6 +355,23 @@ impl Report {
         }
     }
 
+    /// Follow a running test, in the app.
+    pub(crate) fn go_on(&mut self, progress: Progress) {
+        self.seconds = progress.seconds;
+        self.total = progress.total;
+        self.requests = progress.requests;
+        self.by_scripts = Some(progress.by_scripts).filter(|sent| sent.count > 0);
+        // After an hour, a moment is longer than a second. It is sent again
+        // and again while it grows.
+        let moment = progress.moment;
+        let start = moment.seconds - moment.length;
+        let before = |last: &Moment| last.seconds <= start + 0.001;
+        while self.timeline.last().is_some_and(|last| !before(last)) {
+            self.timeline.pop();
+        }
+        self.timeline.push(moment);
+    }
+
     /// Where the test is now, without what is only needed at the end.
     pub(crate) fn progress(&mut self, progress: &LoadProgress) -> Progress {
         let elapsed = progress.elapsed;
@@ -401,5 +430,31 @@ impl Request {
             percentiles: total.percentiles.clone(),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_growing_moment_replaces_itself() {
+        let mut report = Report::default();
+        for (seconds, length) in [(1.0, 1.0), (2.0, 1.0), (3.0, 1.0), (4.0, 2.0), (5.0, 1.0)] {
+            report.go_on(Progress {
+                moment: Moment {
+                    seconds,
+                    length,
+                    ..Moment::default()
+                },
+                ..Progress::default()
+            });
+        }
+        let ends: Vec<_> = report
+            .timeline
+            .iter()
+            .map(|moment| moment.seconds)
+            .collect();
+        assert_eq!(ends, [1.0, 2.0, 4.0, 5.0]);
     }
 }

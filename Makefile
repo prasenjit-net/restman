@@ -17,7 +17,7 @@ test: ## Run all tests but the load tests
 	cargo test --workspace
 
 load-tests: ## Run the load tests, which CI does not
-	cargo test -p restman-engine -p restman --test load -- --ignored
+	cargo test -p restman-engine -p restman --test load --bin restman -- --ignored --skip acts_as_the_command
 
 lint: ## Clippy with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -38,7 +38,7 @@ icon: ## Regenerate the application icon
 screenshots: ## Redraw the pictures in the README
 	mkdir -p target/screenshots docs/screenshots
 	RESTMAN_SCREENSHOTS="$(CURDIR)/target/screenshots" cargo test -p restman --bin restman
-	cd target/screenshots && cp showcase.png across.png light.png palette.png "$(CURDIR)/docs/screenshots"
+	cd target/screenshots && cp showcase.png across.png light.png palette.png load-report.png "$(CURDIR)/docs/screenshots"
 
 bump: ## Bump the version; LEVEL=patch|minor|major
 	cargo xtask bump-version $(or $(LEVEL),patch)

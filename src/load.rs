@@ -1,9 +1,12 @@
 //! `restman load`: a load test, from the terminal or on behalf of the app.
 pub(crate) mod config;
-mod console;
+pub(crate) mod console;
 pub(crate) mod control;
-mod limit;
+pub(crate) mod form;
+pub(crate) mod limit;
+pub(crate) mod process;
 pub(crate) mod report;
+pub(crate) mod sessions;
 pub(crate) mod values;
 
 pub(crate) use limit::Limit;
@@ -32,6 +35,10 @@ const DEFAULT_DURATION: Duration = Duration::from_secs(30);
 const WAITED: f64 = 0.1;
 
 pub(crate) fn run(args: LoadArgs) -> ExitCode {
+    ExitCode::from(status(args))
+}
+
+fn status(args: LoadArgs) -> u8 {
     let controlled = args.controlled;
     // The main thread is too small for scripts on some systems.
     let test = thread::Builder::new()
@@ -43,15 +50,14 @@ pub(crate) fn run(args: LoadArgs) -> ExitCode {
         Err(error) => Err(format!("cannot start: {error}")),
     };
     match outcome {
-        Ok(true) => ExitCode::SUCCESS,
-        Ok(false) => ExitCode::FAILURE,
+        Ok(passed) => u8::from(!passed),
         Err(message) => {
             if controlled {
                 control::send(&Message::Error { message });
             } else {
                 eprintln!("restman: {message}");
             }
-            ExitCode::from(2)
+            2
         }
     }
 }
@@ -170,7 +176,18 @@ impl Test {
         args.controlled = true;
         let document = |content: Option<Environment>| Document::new(content.unwrap_or_default());
         let (environment, globals) = (document(job.environment), document(job.globals));
-        Self::new(args, settings, job.collection, &environment, &globals)
+        if args.source.working_dir.is_none() {
+            args.source.working_dir = job.working_dir;
+        }
+        let mut test = Self::new(args, settings, job.collection, &environment, &globals)?;
+        let run = &mut test.options.run;
+        run.cookies = job.cookies;
+        run.tokens = job.tokens;
+        if let Some(preferences) = job.preferences {
+            let given = std::mem::replace(&mut run.client, preferences.client());
+            overrule(&mut run.client, given, &job.settings);
+        }
+        Ok(test)
     }
 
     fn new(
@@ -261,7 +278,32 @@ impl Test {
     }
 }
 
-fn profile(args: &LoadArgs) -> Result<Profile, String> {
+/// Let the settings of a test replace the app's own.
+fn overrule(client: &mut ClientOptions, given: ClientOptions, settings: &Settings) {
+    let is_set = |names: &[&str]| names.iter().any(|name| settings.contains_key(*name));
+    client.timeout = given.timeout;
+    client.reuse_connections = given.reuse_connections;
+    if is_set(&["insecure"]) {
+        client.verify_certificates = given.verify_certificates;
+    }
+    if is_set(&["ignore-redirects"]) {
+        client.follow_redirects = given.follow_redirects;
+    }
+    if is_set(&["http-version"]) {
+        client.http_version = given.http_version;
+    }
+    if is_set(&["proxy"]) {
+        client.proxy = given.proxy;
+    }
+    if is_set(&["ssl-extra-ca-certs"]) {
+        client.extra_roots = given.extra_roots;
+    }
+    if is_set(&["ssl-client-cert", "ssl-client-cert-list"]) {
+        client.certificates = given.certificates;
+    }
+}
+
+pub(crate) fn profile(args: &LoadArgs) -> Result<Profile, String> {
     if !args.stage.is_empty() {
         let profile = Profile::stages(&args.stage);
         return match (profile.users(), profile.duration()) {

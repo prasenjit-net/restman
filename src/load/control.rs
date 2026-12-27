@@ -3,11 +3,13 @@ use super::{
     config::Settings,
     report::{Progress, Report},
 };
+use crate::settings::Settings as Preferences;
 use restman_collection::{Collection, Environment};
-use restman_engine::Stop;
+use restman_engine::{CookieJar, Stop, Tokens};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{self, BufRead, Write},
+    path::PathBuf,
     thread,
 };
 
@@ -27,6 +29,16 @@ pub(crate) struct Job {
     pub(crate) environment: Option<Environment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) globals: Option<Environment>,
+    /// How the app connects, unless the settings say otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferences: Option<Preferences>,
+    /// Where files named by requests are, unless the settings say otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) working_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub(crate) cookies: CookieJar,
+    #[serde(default)]
+    pub(crate) tokens: Tokens,
 }
 
 /// Lines from the command.
@@ -38,10 +50,9 @@ pub(crate) enum Message {
         report: Box<Report>,
     },
     Progress(Box<Progress>),
-    /// The report is written.
+    /// The report is complete, and saved if that was asked for.
     Finished {
-        passed: bool,
-        stopped: bool,
+        report: Box<Report>,
     },
     /// The test did not take place.
     Error {
@@ -73,4 +84,30 @@ pub(crate) fn receive(stop: &Stop) -> Result<Job, String> {
         stop.set();
     });
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::report::Request;
+
+    #[test]
+    fn a_report_survives_the_way_to_the_app() {
+        let total = Request {
+            count: 3,
+            statuses: [(200, 2), (503, 1)].into(),
+            percentiles: [("p95".to_owned(), 1.5)].into(),
+            distribution: vec![(1.0, 2), (2.0, 1)],
+            ..Request::default()
+        };
+        let message = Message::Finished {
+            report: Box::new(Report {
+                total,
+                ..Report::default()
+            }),
+        };
+        let line = serde_json::to_string(&message).unwrap();
+        assert!(line.contains(r#"{"200":2,"503":1}"#), "{line}");
+        assert_eq!(serde_json::from_str::<Message>(&line).unwrap(), message);
+    }
 }

@@ -143,7 +143,7 @@ pub(crate) fn show(ui: &mut Ui, settings: &mut Settings, commands: &mut Vec<Comm
     ui.weak("Kept unencrypted in a file only your user account can read.");
 }
 
-fn heading(ui: &mut Ui, text: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(10.0);
     ui.label(
         RichText::new(text)
@@ -152,7 +152,7 @@ fn heading(ui: &mut Ui, text: &str) {
     );
 }
 
-fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) {
+pub(super) fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) {
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             vec2(LABEL_WIDTH, 28.0),
@@ -166,7 +166,7 @@ fn row<R>(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui) -> R) {
     });
 }
 
-fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
+pub(super) fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) {
     let edit = TextEdit::singleline(text)
         .margin(vec2(10.0, 5.0))
         .align(eframe::egui::Align2::LEFT_CENTER)

@@ -7,7 +7,7 @@ use super::{
     widgets::{self, menu_item},
 };
 use crate::{
-    app::{Command, FileId, OpenCollection, RestmanApp, SidebarView, Subject},
+    app::{Command, FileId, LoadCommand, OpenCollection, RestmanApp, SidebarView, Subject},
     model::{ItemPath, Place, RowKind, TreeRow, drop_target, matching_rows, tree_rows},
 };
 use eframe::egui::{
@@ -221,8 +221,11 @@ type Action = (&'static str, Icon, fn(Place) -> Command);
 fn row_menu(ui: &mut Ui, place: &Place, container: bool, commands: &mut Vec<Command>) {
     if container {
         container_menu(ui, place, "Auth and scripts", commands);
-    } else if menu_item(ui, true, Some(Icon::Run), "Open", "").clicked() {
-        commands.push(show_item(place));
+    } else {
+        if menu_item(ui, true, Some(Icon::Run), "Open", "").clicked() {
+            commands.push(show_item(place));
+        }
+        load_test(ui, place, commands);
     }
     let entries: [Action; 3] = [
         ("Rename…", Icon::Pen, Command::AskRename),
@@ -258,10 +261,17 @@ fn container_menu(ui: &mut Ui, place: &Place, settings: &str, commands: &mut Vec
     if menu_item(ui, true, Some(Icon::Run), "Run…", "").clicked() {
         commands.push(Command::SetUpRun(place.clone()));
     }
+    load_test(ui, place, commands);
     if menu_item(ui, true, Some(Icon::Gear), settings, "").clicked() {
         commands.push(show_item(place));
     }
     separator(ui);
+}
+
+fn load_test(ui: &mut Ui, place: &Place, commands: &mut Vec<Command>) {
+    if menu_item(ui, true, Some(Icon::Load), "Load test…", "").clicked() {
+        commands.push(Command::Load(LoadCommand::SetUp(place.clone())));
+    }
 }
 
 fn show_item(place: &Place) -> Command {

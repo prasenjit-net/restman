@@ -6,7 +6,7 @@ use super::{
     widgets::{self, shortcut},
 };
 use crate::{
-    app::{Command, FileId, RestmanApp, SidebarView, Subject},
+    app::{Command, FileId, LoadCommand, RestmanApp, SidebarView, Subject},
     model::Place,
 };
 use eframe::egui::{
@@ -182,6 +182,17 @@ pub(crate) fn menus(app: &RestmanApp) -> Vec<(&'static str, Vec<Vec<Entry>>)> {
                         Command::SetUpRun(Place::root(collection)),
                     )
                     .when(has_collection),
+                    entry(
+                        "Load test collection…",
+                        Icon::Load,
+                        Command::Load(LoadCommand::SetUp(Place::root(collection))),
+                    )
+                    .when(has_collection),
+                    entry(
+                        "Open load test report…",
+                        Icon::Load,
+                        Command::Load(LoadCommand::OpenReport),
+                    ),
                 ],
             ],
         ),

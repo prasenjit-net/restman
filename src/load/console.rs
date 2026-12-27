@@ -143,8 +143,7 @@ impl Console {
         match self.output {
             Output::Json => {
                 return send(&Message::Finished {
-                    passed: report.passed,
-                    stopped: report.stopped,
+                    report: Box::new(report.clone()),
                 });
             }
             Output::Live => {

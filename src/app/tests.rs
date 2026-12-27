@@ -2075,3 +2075,5 @@ fn the_hint_in_an_empty_sidebar_fits_it() {
     let end = harness.get_by_label("Add or open").rect().right();
     assert!(hint.left() > rail && hint.right() < end, "{hint:?} {end}");
 }
+
+mod loads;

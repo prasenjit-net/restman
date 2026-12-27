@@ -12,7 +12,7 @@ use std::{
 pub(crate) type Settings = Map<String, Value>;
 
 /// Files and folders, which are looked up next to the configuration file.
-const PATHS: [&str; 10] = [
+pub(crate) const PATHS: [&str; 10] = [
     "collection",
     "environment",
     "globals",
@@ -50,14 +50,10 @@ pub(crate) fn complete(arguments: Vec<OsString>) -> Result<(LoadArgs, Settings),
         let line = line.map(|line| format!(", line {line}"));
         format!("{}{}: {message}", file.display(), line.unwrap_or_default())
     };
-    let mut settings = read(&text).map_err(|message| explain((None, message)))?;
+    let settings = read(&text).and_then(|settings| expanded(&settings));
+    let mut settings = settings.map_err(|message| explain((None, message)))?;
     check_names(&settings).map_err(explain)?;
-    let directory = file.parent().unwrap_or(Path::new(""));
-    for key in PATHS {
-        if let Some(Value::String(path)) = settings.get_mut(key) {
-            *path = directory.join(&*path).to_string_lossy().into_owned();
-        }
-    }
+    locate(&mut settings, file);
     let is_given = |key: &str| from_command_line(&matches, key);
     settings.retain(|key, _| {
         let key = key.as_str();
@@ -83,6 +79,74 @@ pub(crate) fn complete(arguments: Vec<OsString>) -> Result<(LoadArgs, Settings),
         }
     })?;
     finish(matches)
+}
+
+/// Paths in a configuration file start where the file is.
+fn locate(settings: &mut Settings, file: &Path) {
+    let directory = file.parent().unwrap_or(Path::new(""));
+    for key in PATHS {
+        if let Some(Value::String(path)) = settings.get_mut(key) {
+            *path = directory.join(&*path).to_string_lossy().into_owned();
+        }
+    }
+}
+
+/// The settings in a file, for the app to show and change. References to
+/// environment variables stay as they are.
+pub(crate) fn open(file: &Path) -> Result<Settings, String> {
+    let failed = |message: String| format!("cannot use {}: {message}", file.display());
+    let text = fs::read_to_string(file).map_err(|error| failed(error.to_string()))?;
+    let mut settings = read(&text).map_err(failed)?;
+    check_names(&settings).map_err(|(_, message)| failed(message))?;
+    locate(&mut settings, file);
+    Ok(settings)
+}
+
+/// A configuration file with these settings, to be saved at `file`. Each note
+/// becomes a comment at its top.
+pub(crate) fn yaml(settings: &Settings, file: &Path, notes: &[String]) -> Result<String, String> {
+    let mut settings = settings.clone();
+    let directory = file.parent().unwrap_or(Path::new(""));
+    for key in PATHS {
+        if let Some(Value::String(path)) = settings.get_mut(key)
+            && let Ok(inside) = Path::new(&*path).strip_prefix(directory)
+        {
+            *path = match inside.to_string_lossy() {
+                here if here.is_empty() => ".".into(),
+                inside => inside.replace('\\', "/"),
+            };
+        }
+    }
+    let mut text = String::from("# Load test for `restman load --config`\n");
+    for line in notes.iter().flat_map(|note| note.lines()) {
+        text.push_str(&format!("# {line}\n"));
+    }
+    text.push_str(&serde_saphyr::to_string(&settings).map_err(|error| error.to_string())?);
+    Ok(text)
+}
+
+/// The settings as a command to paste into a terminal.
+pub(crate) fn command_line(settings: &Settings) -> Result<String, String> {
+    let arguments = to_arguments(settings).map_err(|(_, message)| message)?;
+    let mut text = String::from("restman load");
+    for argument in arguments {
+        text.push(' ');
+        text.push_str(&quoted(&argument.to_string_lossy()));
+    }
+    Ok(text)
+}
+
+/// For a POSIX shell, or for PowerShell on Windows.
+fn quoted(argument: &str) -> String {
+    let plain = |character: char| character.is_alphanumeric() || "-_=./:%+@,".contains(character);
+    if !argument.is_empty() && argument.chars().all(plain) {
+        return argument.to_owned();
+    }
+    if cfg!(windows) {
+        format!("'{}'", argument.replace('\'', "''"))
+    } else {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    }
 }
 
 /// The arguments the app stands in for.
@@ -117,14 +181,17 @@ fn from_command_line(matches: &ArgMatches, key: &str) -> bool {
 
 fn read(text: &str) -> Result<Settings, String> {
     let value: Value = serde_saphyr::from_str(text).map_err(|error| error.to_string())?;
-    let mut settings = match value {
-        Value::Object(settings) => settings,
-        Value::Null => Map::new(),
-        _ => return Err("expected a list of settings such as \"users: 10\"".into()),
-    };
-    for value in settings.values_mut() {
-        expand(value)?;
+    match value {
+        Value::Object(settings) => Ok(settings),
+        Value::Null => Ok(Map::new()),
+        _ => Err("expected a list of settings such as \"users: 10\"".into()),
     }
+}
+
+/// With every `${NAME}` replaced.
+pub(crate) fn expanded(settings: &Settings) -> Result<Settings, String> {
+    let mut settings = settings.clone();
+    settings.values_mut().try_for_each(expand)?;
     Ok(settings)
 }
 
@@ -289,8 +356,22 @@ fn in_effect(matches: &ArgMatches) -> Settings {
     settings
 }
 
+const HIDDEN: &str = "(hidden)";
+
+/// Remove what a report does not tell. Returns the names of it.
+pub(crate) fn take_hidden(settings: &mut Settings) -> Vec<String> {
+    let mut names = Vec::new();
+    settings.retain(|key, value| {
+        let hidden = value.to_string().contains(HIDDEN);
+        if hidden {
+            names.push(key.clone());
+        }
+        !hidden
+    });
+    names
+}
+
 fn hidden(key: &str, value: &str) -> Value {
-    const HIDDEN: &str = "(hidden)";
     match key {
         "env-var" | "global-var" => {
             let name = value.split_once('=').map_or(value, |(name, _)| name);
@@ -413,6 +494,23 @@ percentiles: [50, 99.9]
         // This one is not the file's fault.
         let error = complete_with("users: 3", &["--grace", "x"]);
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn settings_become_a_command() {
+        let settings = serde_json::json!({
+            "collection": "my shop.json", "stage": [{"1m": 5}], "fail-if": ["p95>1s"],
+            "failure-details": true, "setup": "it's"
+        });
+        let command = command_line(settings.as_object().unwrap()).unwrap();
+        let expected = if cfg!(windows) {
+            "restman load --stage=1m:5 '--fail-if=p95>1s' --failure-details '--setup=it''s' \
+             'my shop.json'"
+        } else {
+            "restman load --stage=1m:5 '--fail-if=p95>1s' --failure-details \
+             '--setup=it'\\''s' 'my shop.json'"
+        };
+        assert_eq!(command, expected);
     }
 
     #[test]

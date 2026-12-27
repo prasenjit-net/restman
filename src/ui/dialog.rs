@@ -1,11 +1,11 @@
 //! Questions that must be answered before going on.
 use super::{
-    settings,
+    load, settings,
     theme::{self, colors},
     widgets,
 };
 use crate::{
-    app::{Command, Dialog, RestmanApp},
+    app::{Command, Dialog, LoadCommand, RestmanApp},
     model::item_at,
 };
 use eframe::egui::{Align, Context, Id, Key, Layout, Modal, Response, ScrollArea, TextEdit, Ui};
@@ -116,6 +116,50 @@ pub(crate) fn show(app: &mut RestmanApp, ctx: &Context, commands: &mut Vec<Comma
                         }
                         if ui.button("Reload").clicked() {
                             commands.push(Command::Reload(*id));
+                        }
+                    })
+                }
+                Dialog::StartLoad(intent) => {
+                    ui.heading("Start the load test?");
+                    ui.label(load::question(intent));
+                    if intent.unknown {
+                        ui.label(
+                            "Some addresses depend on values that only scripts set, so other \
+                             servers may be reached as well.",
+                        );
+                    }
+                    ui.label("Only test servers you are allowed to.");
+                    buttons(ui, |ui| {
+                        if widgets::primary(ui, true, "Start").clicked() {
+                            commands.push(Command::Load(LoadCommand::StartAgreed));
+                        }
+                    })
+                }
+                Dialog::DeleteLoad(id) => {
+                    ui.heading("Delete this report?");
+                    if let Some(session) = app.loads.session(*id) {
+                        let time = load::when(&session.report);
+                        ui.label(format!("{}, {time}", session.report.name));
+                    }
+                    buttons(ui, |ui| {
+                        if widgets::primary(ui, true, "Delete").clicked() {
+                            commands.push(Command::Load(LoadCommand::Delete(*id)));
+                        }
+                    })
+                }
+                Dialog::StopLoads => {
+                    let running = app.loads.active();
+                    ui.heading("Stop and quit?");
+                    let tests = match running {
+                        1 => "A load test is running.".into(),
+                        _ => format!("{running} load tests are running."),
+                    };
+                    ui.label(format!(
+                        "{tests} It ends with Restman. What it has measured so far is kept."
+                    ));
+                    buttons(ui, |ui| {
+                        if widgets::primary(ui, true, "Stop and quit").clicked() {
+                            commands.push(Command::Load(LoadCommand::StopAllAndQuit));
                         }
                     })
                 }
