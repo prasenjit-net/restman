@@ -7,6 +7,7 @@ mod complete;
 mod edit;
 mod json;
 mod scan;
+pub(crate) mod script;
 mod xml;
 
 pub(crate) use complete::choices;
@@ -39,6 +40,7 @@ pub(crate) fn problem(text: &str, language: Language) -> Option<Problem> {
     match language {
         Language::Json => json::problem(text),
         Language::Xml => xml::problem(text),
+        Language::Script => script::problem(text),
         _ => None,
     }
 }

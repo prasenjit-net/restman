@@ -11,6 +11,8 @@ const MAX_LINE: usize = 2000;
 pub(crate) enum Language {
     Json,
     JavaScript,
+    /// JavaScript for the sandbox, in which `{{references}}` mean nothing.
+    Script,
     Xml,
     GraphQl,
     /// Commands and Python, with `#` for comments.
@@ -79,6 +81,39 @@ impl BodyText {
     pub(crate) fn grid(&self) -> Option<&Grid> {
         let grid = || Grid::new(self.pretty.as_deref()?, &self.nodes);
         self.grid.get_or_init(grid).as_ref()
+    }
+
+    /// The line its JSON starts on, if it is JSON.
+    pub(crate) fn root(&self) -> Option<usize> {
+        self.pretty.as_ref().and(self.nodes.first()).map(|_| 0)
+    }
+
+    /// The names in an object, and the lines of their values.
+    pub(crate) fn fields(&self, line: usize) -> Vec<(String, usize)> {
+        let lines = self.pretty.as_deref().unwrap_or_default();
+        if !lines.get(line).is_some_and(|line| line.ends_with('{')) {
+            return Vec::new();
+        }
+        let fields = children(&self.nodes, line).filter_map(|line| {
+            let (key, _) = key_of(&lines[line])?;
+            Some((serde_json::from_str(key).ok()?, line))
+        });
+        fields.collect()
+    }
+
+    /// The lines of what is in a list. None for anything else.
+    pub(crate) fn items(&self, line: usize) -> Option<impl Iterator<Item = usize>> {
+        let text = self.pretty.as_deref()?.get(line)?;
+        let list = text.ends_with('[') || self.value(line) == "[]";
+        list.then(|| children(&self.nodes, line))
+    }
+
+    /// The value on a line, or how it starts.
+    pub(crate) fn value(&self, line: usize) -> &str {
+        let lines = self.pretty.as_deref().unwrap_or_default();
+        let text = lines.get(line).map_or("", |line| line.trim_start());
+        let value = key_of(text).map_or(text, |(_, value)| value);
+        value.strip_suffix(',').unwrap_or(value)
     }
 
     /// Where in the JSON a line of `pretty` is, such as `$.items[2].name`.
@@ -169,6 +204,19 @@ fn nodes(pretty: &str) -> Vec<Node> {
     nodes
 }
 
+/// The lines of what is directly in the object or list that a line opens.
+fn children(nodes: &[Node], parent: usize) -> impl Iterator<Item = usize> {
+    let end = nodes[parent].end.unwrap_or(parent + 1);
+    let next = move |at: &usize| {
+        let mut next = nodes[*at].end.unwrap_or(*at) + 1;
+        while next < end && nodes[next].start != next {
+            next += 1;
+        }
+        (next < end).then_some(next)
+    };
+    std::iter::successors((parent + 1 < end).then_some(parent + 1), next)
+}
+
 /// The key at the start of a line of indented JSON, quoted, and what follows.
 fn key_of(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_start();
@@ -191,17 +239,7 @@ impl Grid {
     const COLUMNS: usize = 60;
 
     fn new(lines: &[String], nodes: &[Node]) -> Option<Self> {
-        let children = |parent: usize| {
-            let end = nodes[parent].end.unwrap_or(parent + 1);
-            let next = move |at: &usize| {
-                let mut next = nodes[*at].end.unwrap_or(*at) + 1;
-                while next < end && nodes[next].start != next {
-                    next += 1;
-                }
-                (next < end).then_some(next)
-            };
-            std::iter::successors((parent + 1 < end).then_some(parent + 1), next)
-        };
+        let children = |parent: usize| children(nodes, parent);
         let is_list = |line: usize| {
             lines[line].ends_with('[')
                 && children(line)
@@ -307,6 +345,8 @@ pub(crate) enum Token {
     Plain,
     Key,
     Text,
+    /// A regular expression.
+    Pattern,
     Number,
     Keyword,
     Comment,
@@ -350,6 +390,9 @@ const KEYWORDS: [&str; 34] = [
     "yield",
 ];
 
+/// The keywords that stand for a value.
+const VALUES: [&str; 5] = ["false", "null", "this", "true", "undefined"];
+
 const GRAPHQL_KEYWORDS: [&str; 8] = [
     "false",
     "fragment",
@@ -372,16 +415,19 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
     }
     let mut tokens: Vec<(Range<usize>, Token)> = Vec::new();
     let mut position = 0;
+    // Whether a slash would divide what is before it.
+    let mut divides = false;
     while let Some(first) = text[position..].chars().next() {
         let rest = &text[position..];
-        let script = language == Language::JavaScript;
+        let script = matches!(language, Language::JavaScript | Language::Script);
         let shell = language == Language::Shell;
         let graphql = language == Language::GraphQl;
         let word = |rest: &str| {
             rest.find(|next: char| !next.is_alphanumeric() && next != '_' && next != '$')
                 .unwrap_or(rest.len())
         };
-        let (length, token) = if let Some(length) = code::reference(rest) {
+        let reference = code::reference(rest).filter(|_| language != Language::Script);
+        let (length, token) = if let Some(length) = reference {
             (length, Token::Reference)
         } else if language == Language::Plain {
             let next = rest[first.len_utf8()..].find("{{");
@@ -414,6 +460,10 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
         } else if script && rest.starts_with("/*") {
             let end = rest[2..].find("*/").map_or(rest.len(), |at| at + 4);
             (end, Token::Comment)
+        } else if script && first == '/' && !divides {
+            (pattern_end(rest), Token::Pattern)
+        } else if script && (rest.starts_with("++") || rest.starts_with("--")) {
+            (2, Token::Plain)
         } else if first.is_ascii_digit() {
             let number = |next: char| !next.is_ascii_alphanumeric() && next != '.';
             (rest.find(number).unwrap_or(rest.len()), Token::Number)
@@ -438,6 +488,16 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
         };
         let range = position..position + length;
         position = range.end;
+        divides = match token {
+            Token::Comment => divides,
+            Token::Keyword => VALUES.contains(&&rest[..length]),
+            // Spaces, `++` and `--` change nothing.
+            Token::Plain if first.is_whitespace() || (length == 2 && "+-".contains(first)) => {
+                divides
+            }
+            Token::Plain => matches!(first, ')' | ']' | '}' | '_' | '$') || first.is_alphanumeric(),
+            _ => true,
+        };
         match tokens.last_mut() {
             Some((last, kind)) if *kind == token && token == Token::Plain => last.end = range.end,
             _ => tokens.push((range, token)),
@@ -446,8 +506,29 @@ pub(crate) fn tokens(text: &str, language: Language) -> Vec<(Range<usize>, Token
     tokens
 }
 
+/// Length of the regular expression at the start, or of its line if
+/// unterminated.
+fn pattern_end(text: &str) -> usize {
+    let (mut escaped, mut class) = (false, false);
+    for (index, character) in text.char_indices().skip(1) {
+        match character {
+            '\n' => return index,
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => {
+                let flags = text[index + 1..].find(|flag: char| !flag.is_ascii_alphabetic());
+                return flags.map_or(text.len(), |length| index + 1 + length);
+            }
+            _ => {}
+        }
+    }
+    text.len()
+}
+
 /// Length of the string literal at the start, or of its line if unterminated.
-fn string_end(text: &str, quote: char) -> usize {
+pub(crate) fn string_end(text: &str, quote: char) -> usize {
     let mut escaped = false;
     for (index, character) in text.char_indices().skip(1) {
         match character {
@@ -520,11 +601,62 @@ mod tests {
     }
 
     #[test]
+    fn json_can_be_walked() {
+        let long = "x".repeat(MAX_LINE * 2);
+        let text = format!(
+            r#"{{"a b":[1,{{"c":{{}}}}],"long":"{long}","\u0065":[],"o":{{"s":"v,","n":2}}}}"#
+        );
+        let body = BodyText::new(None, text.as_bytes());
+        let fields = body.fields(body.root().unwrap());
+        let names: Vec<_> = fields.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["a b", "long", "e", "o"]);
+        let items: Vec<_> = body.items(fields[0].1).unwrap().collect();
+        assert_eq!((items.len(), body.value(items[0])), (2, "1"));
+        assert_eq!(body.fields(items[1])[0].0, "c");
+        assert_eq!(body.fields(body.fields(items[1])[0].1), []);
+        assert_eq!(body.items(fields[2].1).unwrap().count(), 0);
+        assert!(body.items(fields[3].1).is_none());
+        let inner = body.fields(fields[3].1);
+        assert_eq!(body.value(inner[0].1), "\"v,\"");
+        assert_eq!(body.value(inner[1].1), "2");
+        assert_eq!(BodyText::new(None, b"plain").root(), None);
+        assert_eq!(BodyText::default().root(), None);
+    }
+
+    #[test]
+    fn regular_expressions_are_not_divisions() {
+        let patterns = |text: &str| -> Vec<String> {
+            let tokens = tokens(text, Language::Script).into_iter();
+            let patterns = tokens.filter(|(_, token)| *token == Token::Pattern);
+            patterns.map(|(range, _)| text[range].to_owned()).collect()
+        };
+        assert_eq!(patterns(r#"a.match(/["'\/]/g, 1)"#), [r#"/["'\/]/g"#]);
+        assert_eq!(patterns("x = /[/]/; y"), ["/[/]/"]);
+        assert_eq!(
+            patterns("return /a/.test(b) && !/c/i.test(d)"),
+            ["/a/", "/c/i"]
+        );
+        assert_eq!(patterns("x = /open\ny"), ["/open"]);
+        for division in [
+            "a / b / c",
+            "f(x) / 2 / 3",
+            "a[0] /* x */ / 2 / 1",
+            "i++ / 2 / 3",
+            "1 / 2 / 3",
+            "this / a / b",
+            "// /a/",
+        ] {
+            assert_eq!(patterns(division), [""; 0], "{division}");
+        }
+    }
+
+    #[test]
     fn tokens_cover_the_text() {
         let script = "const a = 'it\\'s'; // é\npm.test(`x\n${1}`, 0x1F); /* open";
         for language in [
             Language::Json,
             Language::JavaScript,
+            Language::Script,
             Language::Shell,
             Language::Xml,
             Language::GraphQl,

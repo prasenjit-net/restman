@@ -3,10 +3,12 @@
 //!
 //! Scripts have no access to files, processes or the network. What they may do
 //! outside the engine goes through [`Host`].
+mod check;
 mod console;
 mod native;
 mod sandbox;
 
+pub use check::{SyntaxError, check};
 pub use sandbox::{
     Assertion, Host, HostReply, Outcome, Sandbox, SandboxError, Script, ScriptFailure,
 };

@@ -3693,6 +3693,7 @@ dependencies = [
  "restman-collection",
  "restman-convert",
  "restman-engine",
+ "restman-sandbox",
  "restman-store",
  "restman-test-server",
  "rfd",

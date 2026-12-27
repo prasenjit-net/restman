@@ -2077,3 +2077,4 @@ fn the_hint_in_an_empty_sidebar_fits_it() {
 }
 
 mod loads;
+mod scripts;

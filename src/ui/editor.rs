@@ -1,24 +1,27 @@
 //! The editor for bodies, queries and scripts. Works out what keys mean before
 //! the text field sees them, and draws around it.
 use super::{
-    suggest, syntax,
+    suggest::{self, Source},
+    syntax,
     theme::{self, colors},
     widgets,
 };
 use crate::{
-    code::{self, Edit, Problem},
+    code::{
+        self, Edit, Problem,
+        script::{self, Surroundings},
+    },
     format::Language,
 };
 use eframe::egui::{
-    self, Align2, Context, Event, Galley, Id, Key, Pos2, Rect, RichText, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, Ui, WidgetInfo,
+    self, Align2, Context, Event, Galley, Id, Key, Pos2, Rect, Response, RichText, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo,
     cache::{ComputerMut, FrameCache},
     pos2,
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
     vec2,
 };
-use restman_engine::Variables;
 use std::ops::Range;
 
 const MESSAGE_HEIGHT: f32 = 27.0;
@@ -182,15 +185,18 @@ pub(crate) fn show(
     ui: &mut Ui,
     id: Id,
     text: &mut String,
-    language: Language,
+    source: Source<'_>,
     hint: &'static str,
-    variables: Option<&Variables>,
 ) -> bool {
+    let language = source.language;
     let digits = (text.lines().count().max(1)).to_string().len().max(2);
     let gutter = 28.0 + 8.0 * digits as f32;
     let hint = RichText::new(hint).font(theme::mono(syntax::CODE_SIZE));
     // What is wrong is said below; that moves nothing above it.
-    let message = problem(ui.ctx(), text, language).map(|problem| {
+    // A script is hardly ever right in the middle of a name.
+    let ready = source.script.is_none() || !suggest::is_open(ui.ctx(), field_id(id));
+    let message = problem(ui.ctx(), text, language).filter(|_| ready);
+    let message = message.map(|problem| {
         let line = text[..problem.range.start].matches('\n').count() + 1;
         format!("Line {line}: {}", problem.message)
     });
@@ -202,10 +208,6 @@ pub(crate) fn show(
         .show(ui, |ui| {
             let mut layouter = syntax::code_layouter(language);
             let id = field_id(id);
-            let source = suggest::Source {
-                variables,
-                language,
-            };
             let old = text.clone();
             let picked = suggest::before(ui, id, text, source);
             let typed = !picked && keys(ui, id, text, language);
@@ -229,7 +231,10 @@ pub(crate) fn show(
                 galley: &output.galley,
                 origin: output.galley_pos,
             };
-            let problem = problem(ui.ctx(), text, language);
+            let problem = problem(ui.ctx(), text, language).filter(|_| ready);
+            if let Some(around) = source.script {
+                drawn.explain(ui, &response, around);
+            }
             let wrong = problem.as_ref().map(|problem| {
                 let line = text[..problem.range.start].matches('\n').count() + 1;
                 (line, problem)
@@ -265,8 +270,11 @@ pub(crate) fn show(
                 caret.translate(output.galley_pos.to_vec2())
             });
             let anchor = caret.unwrap_or(response.rect);
-            let typed = typed || response.changed();
+            // What was chosen may be a function that takes a name.
+            let chosen = picked && source.script.is_some();
+            let typed = typed || chosen || response.changed();
             suggest::after(ui, id, &response, typed, anchor, text, source);
+            suggest::arguments(ui, id, typed, text, source, |at| drawn.place(at..at));
             theme::named(response, "Code");
             *text != old
         })
@@ -360,6 +368,29 @@ impl Drawn<'_> {
         let stroke = Stroke::new(1.0, colors().bad);
         ui.painter().add(Shape::line(wave.collect(), stroke));
         place
+    }
+
+    /// Tell what the word under the pointer is for.
+    fn explain(&self, ui: &Ui, field: &Response, around: &Surroundings<'_>) {
+        let Some(pointer) = ui.input(|input| input.pointer.hover_pos()) else {
+            return;
+        };
+        if !field.hovered() {
+            return;
+        }
+        let at = self.galley.cursor_from_pos(pointer - self.origin);
+        let at = byte_of(self.text, usize::from(at.index));
+        let Some(help) = script::explain(self.text, at, around) else {
+            return;
+        };
+        if !self.place(help.range).contains(pointer) {
+            return;
+        }
+        field.clone().on_hover_ui_at_pointer(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(help.title).font(theme::mono_bold(12.0)));
+            ui.label(RichText::new(help.about).font(theme::sans(12.0)));
+        });
     }
 
     fn outline(&self, ui: &Ui, range: Range<usize>) {

@@ -42,7 +42,7 @@ impl Edit {
 fn has_brackets(language: Language) -> bool {
     matches!(
         language,
-        Language::Json | Language::JavaScript | Language::GraphQl
+        Language::Json | Language::JavaScript | Language::Script | Language::GraphQl
     )
 }
 
@@ -105,7 +105,7 @@ fn typed_in_code(
     language: Language,
 ) -> Option<Edit> {
     let quote = match language {
-        Language::JavaScript => matches!(letter, '"' | '\'' | '`'),
+        Language::JavaScript | Language::Script => matches!(letter, '"' | '\'' | '`'),
         _ => letter == '"',
     };
     let pair = closer(letter).or_else(|| quote.then_some(letter));
@@ -441,13 +441,13 @@ fn line_start(text: &str, at: usize) -> usize {
 }
 
 /// The white space that the line of a position starts with.
-fn indentation(text: &str, at: usize) -> &str {
+pub(super) fn indentation(text: &str, at: usize) -> &str {
     let line = &text[line_start(text, at)..];
     &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
 }
 
 /// One level of indentation, as used in the text so far.
-fn unit(text: &str) -> String {
+pub(super) fn unit(text: &str) -> String {
     let first = text.lines().find_map(|line| {
         let space = indentation(line, 0);
         (!space.is_empty() && space.len() < line.len()).then_some(space)
