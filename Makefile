@@ -1,8 +1,8 @@
 .DEFAULT_GOAL := help
-.PHONY: help build release run test lint fmt check bundle icon screenshots bump clean
+.PHONY: help build release run test load-tests lint fmt check bundle icon screenshots bump clean
 
 help: ## Show this help
-	@awk -F ':.*## ' '/^[a-z]+:.*## / {printf "  %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk -F ':.*## ' '/^[a-z-]+:.*## / {printf "  %-11s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## Debug build
 	cargo build
@@ -13,8 +13,11 @@ release: ## Optimized build
 run: ## Run the app; pass arguments with ARGS="file.json"
 	cargo run -- $(ARGS)
 
-test: ## Run all tests
+test: ## Run all tests but the load tests
 	cargo test --workspace
+
+load-tests: ## Run the load tests, which CI does not
+	cargo test -p restman-engine -p restman --test load --bin restman -- --ignored --skip acts_as_the_command
 
 lint: ## Clippy with warnings as errors
 	cargo clippy --workspace --all-targets -- -D warnings

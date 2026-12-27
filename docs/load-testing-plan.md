@@ -107,14 +107,14 @@ Shared with `restman run`, with the same names: collection, `-e`, `-g`,
 | Option | Default | Meaning |
 | --- | --- | --- |
 | **Load** | | |
-| `-u, --users N` | 10 | Users at once, 1 to 10,000; with `--rate` the most there may be, 100 by default |
+| `-u, --users N` | 10 | Users at once, 1 to 1,000; with `--rate` the most there may be, 100 by default |
 | `--duration TIME` | 30s | The whole test, ramps included: `45s`, `5m`, `1h30m` |
 | `-n, --iteration-count N` | | Total for all users together |
 | `--iterations-per-user N` | | Each user stops after this many |
 | `--ramp-up TIME` | 0s | Time until all users have started |
 | `--ramp-down TIME` | 0s | Time in which users leave at the end |
 | `--stage TIME:USERS` | | Repeatable, such as `--stage 1m:50 --stage 5m:50 --stage 30s:0`; replaces users, duration and ramps |
-| `--rate RATE` | | Iterations to start, such as `200/s` or `90/m`; the ramps then change the rate. Not with stages, `--iterations-per-user` or `--delay-iteration` |
+| `--rate RATE` | | Iterations to start, such as `200/s` or `90/m`, up to 1,000 a second; the ramps then change the rate. Not with stages, `--iterations-per-user` or `--delay-iteration` |
 | `--delay-iteration TIME` | 0s | Pause of a user between iterations; `1s-5s` picks a random one |
 | `--grace TIME` | 10s | Time for requests under way at the end |
 | **State** | | |
@@ -471,7 +471,8 @@ part, and works.
 - p50 with a test script is within 5 ms of p50 without one.
 - Memory after 10 minutes is within 10% of memory after 1 minute.
 - p95 is within 10% of k6 on the same local server.
-- CI runs a short test with 200 users on macOS, Linux and Windows.
+- A short test with 200 users passes. `make load-tests` runs it with all other
+  tests that put load on a server; CI runs none of them.
 
 Measured: 1,873 requests a second, with p50 53 ms and p95 56 ms. k6 found 1,890,
 53 ms and 55 ms. With 50 users and scripts, memory stayed around 400 MB.
@@ -482,7 +483,7 @@ Everything under *The app and the command*.
 
 **Tests:** window tests for the form, confirmation, two tests at once, stopping,
 a process that dies, reports after a restart, and opening a report; screenshots
-in light and dark; the process tests run on all three systems.
+in light and dark. Those that start a load test run with `make load-tests` only.
 
 **Done when** three tests can run at once and be stopped separately, the window
 stays responsive meanwhile, and no process is left after the app is killed.

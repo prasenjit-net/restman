@@ -60,11 +60,8 @@ fn report(directory: &Path) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-#[test]
-fn a_configuration_file_and_switches_make_a_test() {
-    let server = server();
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
+/// Writes a collection and a `load.yaml` for it, and a folder to start from.
+fn configure(path: &Path, server: &Server) {
     write(path, "shop.json", &shop());
     let config = format!(
         "collection: shop.json\nenv-var:\n  base: {}\nusers: 3\niteration-count: 5\n\
@@ -73,12 +70,16 @@ fn a_configuration_file_and_switches_make_a_test() {
     );
     fs::create_dir(path.join("elsewhere")).unwrap();
     fs::write(path.join("load.yaml"), config).unwrap();
-    let args = ["--config", "../load.yaml", "-n", "20"];
+}
 
-    let output = restman(
-        &path.join("elsewhere"),
-        &[&args[..], &["--dry-run"]].concat(),
-    );
+#[test]
+fn a_dry_run_shows_the_settings_and_sends_nothing() {
+    let server = server();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    configure(path, &server);
+    let args = ["--config", "../load.yaml", "-n", "20", "--dry-run"];
+    let output = restman(&path.join("elsewhere"), &args);
     let shown = text(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert!(shown.contains("iteration-count  20"), "{shown}");
@@ -87,7 +88,16 @@ fn a_configuration_file_and_switches_make_a_test() {
         "{shown}"
     );
     assert!(server.received().is_empty() && !path.join("result.json").exists());
+}
 
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_configuration_file_and_switches_make_a_test() {
+    let server = server();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    configure(path, &server);
+    let args = ["--config", "../load.yaml", "-n", "20"];
     let output = restman(&path.join("elsewhere"), &args);
     let shown = text(&output.stdout);
     assert_eq!(
@@ -124,25 +134,27 @@ fn a_configuration_file_and_switches_make_a_test() {
     assert!(!all.contains("token=abc"), "queries may hold secrets");
 }
 
-#[test]
-fn the_exit_code_tells_whether_it_passed() {
+/// Runs small tests, and compares the exit code and a part of the output.
+fn expect(cases: &[(&[&str], i32, &str)]) {
     let server = server();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     write(path, "shop.json", &shop());
     let base = format!("base={}", server.url());
-    let run = |more: &[&str]| {
-        let args = [
-            &["shop.json", "--env-var", &base, "-n", "4", "-u", "2"],
-            more,
-        ]
-        .concat();
+    for (more, code, expected) in cases {
+        let args = [&["shop.json", "--env-var", &base, "-n", "4"], *more].concat();
         let output = restman(path, &args);
         let texts = text(&output.stdout) + &text(&output.stderr);
-        (output.status.code().unwrap(), texts)
-    };
-    for (args, code, expected) in [
-        (&["--folder", "Busy"][..], 0, "Passed"),
+        assert_eq!(output.status.code(), Some(*code), "{more:?}\n{texts}");
+        assert!(texts.contains(expected), "{more:?}: {expected}\n{texts}");
+    }
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn the_exit_code_tells_whether_it_passed() {
+    expect(&[
+        (&["--folder", "Busy"], 0, "Passed"),
         (
             &["--folder", "Checked"],
             1,
@@ -163,6 +175,17 @@ fn the_exit_code_tells_whether_it_passed() {
             1,
             "cannot connect to",
         ),
+        (
+            &["--rate", "5", "--folder", "Busy"],
+            0,
+            "5 iterations/s, 4 iterations, at most 100 users",
+        ),
+    ]);
+}
+
+#[test]
+fn impossible_tests_do_not_start() {
+    expect(&[
         (
             &["--folder", "Nowhere"],
             2,
@@ -185,12 +208,10 @@ fn the_exit_code_tells_whether_it_passed() {
             "the ramps are longer than the test",
         ),
         (&["--stage", "5s"], 2, "expected TIME:USERS"),
-        (
-            &["--rate", "5", "--folder", "Busy"],
-            0,
-            "5 iterations/s, 4 iterations, at most 2 users",
-        ),
+        (&["--stage", "5s:1001"], 2, "at most 1000 users"),
+        (&["--users", "1001"], 2, "1001 is not in 1..=1000"),
         (&["--rate", "5/d"], 2, "\"/d\" is not a unit"),
+        (&["--rate", "1001/s"], 2, "at most 1000 iterations a second"),
         (
             &["--rate", "5/s", "--delay-iteration", "1s"],
             2,
@@ -198,14 +219,11 @@ fn the_exit_code_tells_whether_it_passed() {
         ),
         (&["--abort-if", "p95[Nope]>1s"], 2, "not part of the test"),
         (&["--html", "missing/result.html"], 2, "cannot write"),
-    ] {
-        let (found, texts) = run(args);
-        assert_eq!(found, code, "{args:?}\n{texts}");
-        assert!(texts.contains(expected), "{args:?}: {expected}\n{texts}");
-    }
+    ]);
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn a_rate_starts_iterations_in_time() {
     let server = server();
     let directory = tempfile::tempdir().unwrap();
@@ -249,6 +267,7 @@ fn a_rate_starts_iterations_in_time() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn a_hopeless_test_ends_early() {
     let server = server();
     let directory = tempfile::tempdir().unwrap();
@@ -329,6 +348,7 @@ fn wait_for_requests(server: &Server) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn ctrl_c_ends_the_test_with_a_report() {
     let server = server();
     let directory = tempfile::tempdir().unwrap();
@@ -367,6 +387,7 @@ fn messages(test: &mut Child) -> impl Iterator<Item = Value> + use<> {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn the_app_can_follow_and_stop_a_test() {
     let server = server();
     let directory = tempfile::tempdir().unwrap();
@@ -427,9 +448,9 @@ fn the_app_hears_why_a_test_cannot_start() {
     }
 }
 
-/// Runs in CI on every system, since they differ in how many connections they
-/// allow.
+/// Systems differ in how many connections they allow.
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn two_hundred_users_are_no_problem() {
     let server = server();
     let directory = tempfile::tempdir().unwrap();

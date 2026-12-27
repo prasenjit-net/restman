@@ -2,6 +2,11 @@
 use restman_engine::Stage;
 use std::{ops::RangeInclusive, time::Duration};
 
+/// More would test this computer rather than the server, and may harm both.
+pub(crate) const MOST_USERS: usize = 1000;
+/// Iterations that start in a second.
+pub(crate) const MOST_RATE: f64 = 1000.0;
+
 /// A length of time such as `500ms`, `45s`, `1.5m` or `1h30m`.
 pub(crate) fn duration(text: &str) -> Result<Duration, String> {
     let mut total = Duration::ZERO;
@@ -57,8 +62,8 @@ pub(crate) fn stage(text: &str) -> Result<Stage, String> {
     Ok(Stage {
         duration: duration(time)?,
         users: match users.trim().parse() {
-            Ok(users @ 0..=10_000) => users,
-            Ok(_) => return Err("there can be at most 10000 users".into()),
+            Ok(users @ 0..=MOST_USERS) => users,
+            Ok(_) => return Err(format!("there can be at most {MOST_USERS} users")),
             Err(_) => return Err(expected()),
         },
     })
@@ -95,7 +100,9 @@ pub(crate) fn rate(text: &str) -> Result<Rate, String> {
     let number = number.trim().parse::<f64>();
     let number = number.map_err(|_| "expected a rate such as 200/s or 90/m".to_owned())?;
     match number / seconds {
-        rate if rate > 10_000.0 => Err("there can be at most 10000/s".into()),
+        rate if rate > MOST_RATE => Err(format!(
+            "there can be at most {MOST_RATE} iterations a second"
+        )),
         rate if rate > 0.0 => Ok(Rate(rate)),
         _ => Err("the rate has to be more than 0".into()),
     }
@@ -141,14 +148,14 @@ mod tests {
         };
         assert_eq!(stage("1m:50"), Ok(expected));
         assert_eq!(stage("1m: 50"), Ok(expected));
-        assert!(stage("50").is_err() && stage("1m:").is_err() && stage("1m:10001").is_err());
+        assert!(stage("50").is_err() && stage("1m:").is_err() && stage("1m:1001").is_err());
         let seconds = Duration::from_secs;
         assert_eq!(pause("1s-5s"), Ok(Pause(seconds(1)..=seconds(5))));
         assert_eq!(pause("2s"), Ok(Pause(seconds(2)..=seconds(2))));
         assert!(pause("5s-1s").is_err());
         assert_eq!(rate("200/s"), Ok(Rate(200.0)));
         assert_eq!((rate("90/m"), rate("0.5")), (Ok(Rate(1.5)), Ok(Rate(0.5))));
-        for bad in ["", "0/s", "-1/s", "5/d", "x/s", "10001", "NaN"] {
+        for bad in ["", "0/s", "-1/s", "5/d", "x/s", "1001", "60001/m", "NaN"] {
             assert!(rate(bad).is_err(), "{bad}");
         }
         assert_eq!(percent("p99.9"), Ok(99.9));

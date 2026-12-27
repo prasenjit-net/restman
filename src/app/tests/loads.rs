@@ -363,16 +363,24 @@ fn settled(app: &RestmanApp) -> bool {
     app.loads.is_settled()
 }
 
-#[test]
-fn a_test_is_set_up_watched_and_read() {
-    let directory = tempfile::tempdir().unwrap();
-    let (_server, path) = slow_project(directory.path());
-    let mut harness = testing(&path);
+/// A form for one of the folders, for three users.
+fn set_up(path: &Path) -> Harness<'static, RestmanApp> {
+    let mut harness = testing(path);
     harness.get_by_label("Orders").click_secondary();
     harness.run_steps(3);
     click(&mut harness, "Load test…");
     assert_eq!(form(&mut harness).folders, ["Orders"]);
     form(&mut harness).users = 3;
+    form(&mut harness).duration = "1m".into();
+    harness.run_steps(3);
+    harness
+}
+
+#[test]
+fn a_test_is_set_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    let mut harness = set_up(&path);
     form(&mut harness).duration = "oops".into();
     harness.run_steps(3);
     harness.get_by_label_contains("is not a");
@@ -382,7 +390,14 @@ fn a_test_is_set_up_watched_and_read() {
     harness.run_steps(3);
     harness.get_by_label_contains("3 users for 1m  ·  2 requests in each iteration");
     screenshot(&mut harness, "load-form");
+}
 
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_test_is_watched_and_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    let mut harness = set_up(&path);
     // The server is on this computer, so nobody is asked.
     click(&mut harness, "Start test");
     assert!(harness.state().dialog.is_none());
@@ -414,6 +429,7 @@ fn a_test_is_set_up_watched_and_read() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn several_tests_run_at_once_and_end_with_the_app() {
     let directory = tempfile::tempdir().unwrap();
     let (_server, path) = slow_project(directory.path());
@@ -462,23 +478,35 @@ fn several_tests_run_at_once_and_end_with_the_app() {
     until(&mut harness, settled);
 }
 
-#[test]
-fn servers_elsewhere_are_asked_about_once() {
-    let directory = tempfile::tempdir().unwrap();
+/// Asks for a test of a server that is not on this computer.
+fn elsewhere(directory: &Path) -> Harness<'static, RestmanApp> {
     // A name that never exists.
     let items = json!([{"name": "A", "request": "{{base}}/a"}]);
-    let path = project(directory.path(), "http://load.invalid", items);
+    let path = project(directory, "http://load.invalid", items);
     let mut harness = testing(&path);
     load(&mut harness, LoadCommand::SetUp(at(&[])));
     let form = form(&mut harness);
     (form.users, form.iterations, form.duration) = (2, "4".into(), String::new());
     harness.run_steps(3);
     click(&mut harness, "Start test");
+    harness
+}
+
+#[test]
+fn servers_elsewhere_are_asked_about() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = elsewhere(directory.path());
     harness.get_by_label("Restman will send requests to load.invalid as 2 users.");
     screenshot(&mut harness, "load-question");
     click(&mut harness, "Cancel");
     assert!(harness.state().loads.sessions.is_empty());
-    click(&mut harness, "Start test");
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn servers_elsewhere_are_asked_about_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut harness = elsewhere(directory.path());
     click(&mut harness, "Start");
     until(&mut harness, settled);
     // Without a response, a request has failed, whatever the scripts say.
@@ -518,6 +546,7 @@ fn a_test_that_breaks_off_says_why() {
 }
 
 #[test]
+#[ignore = "a load test, run by make load-tests"]
 fn reports_are_kept_and_can_be_repeated() {
     let directory = tempfile::tempdir().unwrap();
     let (_server, path) = slow_project(directory.path());
@@ -575,11 +604,9 @@ fn reports_are_kept_and_can_be_repeated() {
     assert_eq!((harness.state().loads.sessions.len(), kept()), (1, 1));
 }
 
-#[test]
-fn a_rate_and_an_early_end_are_set_up() {
-    let directory = tempfile::tempdir().unwrap();
-    let (_server, path) = slow_project(directory.path());
-    let mut harness = testing(&path);
+/// A form for a fixed rate that ends early if requests fail.
+fn rated(path: &Path) -> Harness<'static, RestmanApp> {
+    let mut harness = testing(path);
     load(&mut harness, LoadCommand::SetUp(at(&[])));
     click(&mut harness, "For a fixed rate");
     let form = form(&mut harness);
@@ -596,6 +623,22 @@ fn a_rate_and_an_early_end_are_set_up() {
     screenshot(&mut harness, "load-rate");
     scroll(&mut harness, 5000.0);
     screenshot(&mut harness, "load-limits");
+    harness
+}
+
+#[test]
+fn a_rate_and_an_early_end_are_set_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    rated(&path);
+}
+
+#[test]
+#[ignore = "a load test, run by make load-tests"]
+fn a_rate_is_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_server, path) = slow_project(directory.path());
+    let mut harness = rated(&path);
     click(&mut harness, "Start test");
     until(&mut harness, settled);
     let report = &harness.state().loads.sessions[0].report;

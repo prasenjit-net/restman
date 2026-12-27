@@ -1,7 +1,7 @@
 //! Command-line arguments. Option names follow Newman where it has them.
 use crate::load::{
     Limit,
-    values::{Pause, Rate, duration, pause, percent, rate, stage},
+    values::{MOST_USERS, Pause, Rate, duration, pause, percent, rate, stage},
 };
 use clap::{Args, Parser, Subcommand};
 use restman_engine::Stage;
@@ -151,11 +151,11 @@ pub(crate) struct LoadArgs {
     #[arg(short, long, value_name = "FILE")]
     pub(crate) config: Option<PathBuf>,
 
-    /// Users at once; with a rate, the most there may be [default with --rate:
-    /// 100]
+    /// Users at once, up to 1000; with a rate, the most there may be [default
+    /// with --rate: 100]
     #[arg(short, long, value_name = "N", default_value_t = 10, help_heading = LOAD,
           default_value_if("rate", clap::builder::ArgPredicate::IsPresent, "100"),
-          value_parser = clap::value_parser!(u32).range(1..=10_000))]
+          value_parser = clap::value_parser!(u32).range(1..=MOST_USERS as i64))]
     pub(crate) users: u32,
     /// How long the test takes, ramps included, such as 45s or 1h30m [default:
     /// 30s without a number of iterations]
@@ -179,8 +179,8 @@ pub(crate) struct LoadArgs {
     #[arg(long, value_name = "TIME:USERS", value_parser = stage, help_heading = LOAD,
           conflicts_with_all = ["users", "duration", "ramp_up", "ramp_down"])]
     pub(crate) stage: Vec<Stage>,
-    /// Start this many iterations a second, such as 200/s or 90/m, however slow
-    /// the server is; ramps then change the rate
+    /// Start this many iterations a second, such as 200/s or 90/m and up to
+    /// 1000/s, however slow the server is; ramps then change the rate
     #[arg(long, value_name = "RATE", value_parser = rate, help_heading = LOAD,
           conflicts_with_all = ["stage", "iterations_per_user", "delay_iteration"])]
     pub(crate) rate: Option<Rate>,

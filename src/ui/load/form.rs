@@ -6,7 +6,7 @@ use crate::{
         HOPELESS,
         console::count,
         form::{Amount, Checked, Choice, Form, LimitRow, StageRow, Targets, choices},
-        values::{duration, duration_text, pause, rate},
+        values::{MOST_USERS, duration, duration_text, pause, rate},
     },
     ui::{
         chart::{self, Chart, Look, Series},
@@ -334,7 +334,7 @@ fn stages(ui: &mut Ui, form: &mut Form) {
                 let label = format!("Time of stage {}", index + 1);
                 time(ui, &label, &mut stage.time, "1m");
                 ui.label("go to");
-                let users = DragValue::new(&mut stage.users).range(0..=10_000);
+                let users = DragValue::new(&mut stage.users).range(0..=MOST_USERS);
                 number(ui, &format!("Users of stage {}", index + 1), users);
                 ui.label(if stage.users == 1 { "user" } else { "users" });
                 if last > 1 && widgets::close_button(ui, "Remove stage").clicked() {
@@ -363,13 +363,13 @@ fn steady(ui: &mut Ui, form: &mut Form) {
             ui.weak("iterations to start, such as 20/s or 90/m, however slow the server is");
         });
         row(ui, "At most", |ui| {
-            let users = DragValue::new(&mut form.most_users).range(1..=10_000);
+            let users = DragValue::new(&mut form.most_users).range(1..=MOST_USERS);
             number(ui, "Most users", users);
             ui.weak("users at once; if all are busy, iterations start late");
         });
     } else {
         row(ui, "", |ui| {
-            let users = DragValue::new(&mut form.users).range(1..=10_000);
+            let users = DragValue::new(&mut form.users).range(1..=MOST_USERS);
             number(ui, "Number of users", users);
             ui.weak("at once, each going through the requests again and again");
         });
