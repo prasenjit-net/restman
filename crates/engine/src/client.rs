@@ -488,9 +488,7 @@ fn is_disconnect(error: &hyper::Error) -> bool {
     error.is_canceled()
         || error.is_closed()
         || error.is_incomplete_message()
-        || error
-            .source()
-            .is_some_and(|source| source.is::<io::Error>())
+        || error.source().is_some_and(<dyn Error>::is::<io::Error>)
 }
 
 /// HTTP/2 names the host in the address and has no per-connection headers.

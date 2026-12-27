@@ -121,14 +121,19 @@ async fn a_new_connection_that_fails_is_not_tried_again() {
     assert_eq!(server.received().len(), 1);
 }
 
-#[tokio::test]
-async fn an_unfinished_exchange_ends_its_connection() {
-    let server = Server::start(|request| {
+/// Answers with the path, which takes a while for `/slow`.
+fn slow_server() -> Server {
+    Server::start(|request| {
         if request.target == "/slow" {
             thread::sleep(Duration::from_millis(400));
         }
         Reply::new("200 OK", request.target.clone())
-    });
+    })
+}
+
+#[tokio::test]
+async fn an_unfinished_exchange_ends_its_connection() {
+    let server = slow_server();
     let mut client = Client::new(ClientOptions {
         timeout: Some(Duration::from_millis(150)),
         ..ClientOptions::default()
