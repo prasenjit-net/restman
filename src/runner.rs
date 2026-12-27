@@ -64,6 +64,7 @@ fn execute(args: &RunArgs) -> Result<Summary, String> {
             },
             certificates: certificates(args)?,
             extra_roots: args.ssl_extra_ca_certs.clone(),
+            ..ClientOptions::default()
         },
         iterations: args.iteration_count,
         data,

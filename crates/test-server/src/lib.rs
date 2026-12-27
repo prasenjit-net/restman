@@ -14,6 +14,8 @@ pub struct Received {
     pub target: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Which connection it came over, counted from 1.
+    pub connection: usize,
 }
 
 impl Received {
@@ -34,6 +36,17 @@ pub struct Reply {
     pub status: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    end: End,
+}
+
+/// What happens to the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    KeepOpen,
+    /// Closed after the answer, without saying so.
+    HangUp,
+    /// Closed instead of answering.
+    Silent,
 }
 
 impl Reply {
@@ -42,7 +55,22 @@ impl Reply {
             status,
             headers: Vec::new(),
             body: body.into(),
+            end: End::KeepOpen,
         }
+    }
+
+    /// Close the connection instead of answering.
+    pub fn none() -> Self {
+        Self {
+            end: End::Silent,
+            ..Self::new("", "")
+        }
+    }
+
+    /// Close the connection after answering, without announcing it.
+    pub fn hang_up(mut self) -> Self {
+        self.end = End::HangUp;
+        self
     }
 
     pub fn header(mut self, name: &str, value: impl Into<String>) -> Self {
@@ -63,10 +91,10 @@ impl Server {
         let received = Arc::new(Mutex::new(Vec::new()));
         let (log, handler) = (received.clone(), Arc::new(handler));
         thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+            for (index, stream) in listener.incoming().flatten().enumerate() {
                 let (log, handler) = (log.clone(), handler.clone());
                 // A client that hangs up early is part of some tests.
-                thread::spawn(move || serve(stream, &log, &*handler).ok());
+                thread::spawn(move || serve(stream, index + 1, &log, &*handler).ok());
             }
         });
         Self { address, received }
@@ -92,14 +120,19 @@ impl Server {
 
 fn serve(
     stream: TcpStream,
+    connection: usize,
     log: &Mutex<Vec<Received>>,
     handler: &(impl Fn(&Received) -> Reply + ?Sized),
 ) -> io::Result<()> {
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    while let Some(request) = read_request(&mut reader)? {
+    while let Some(mut request) = read_request(&mut reader)? {
+        request.connection = connection;
         log.lock().unwrap().push(request.clone());
         let reply = handler(&request);
+        if reply.end == End::Silent {
+            break;
+        }
         let mut head = format!("HTTP/1.1 {}\r\n", reply.status);
         for (name, value) in &reply.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
@@ -108,6 +141,9 @@ fn serve(
         writer.write_all(head.as_bytes())?;
         if request.method != "HEAD" {
             writer.write_all(&reply.body)?;
+        }
+        if reply.end == End::HangUp {
+            break;
         }
     }
     Ok(())
