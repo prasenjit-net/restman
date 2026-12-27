@@ -41,6 +41,8 @@ pub use outline::{Outline, OutlineBody, OutlinePart, PartContent, outline};
 pub use plan::{Step, UnknownFolder, plan, step_for};
 pub use prepare::{PrepareError, PreparedRequest, host, prepare};
 pub use proxy::ProxySettings;
-pub use restman_sandbox::{Assertion, LICENSE as SANDBOX_LICENSE, ScriptFailure};
+pub use restman_sandbox::{
+    Assertion, LICENSE as SANDBOX_LICENSE, ScriptFailure, check as check_script,
+};
 pub use runner::{Event, Failure, RunError, RunOptions, Stop, Summary, run, send};
 pub use variables::{Scope, Variables, references};

@@ -134,6 +134,10 @@ The light theme, with an environment's values and the console open:
 - JSON and XML bodies are indented, closed and checked as you type, and names used
   elsewhere in the body are suggested. Format indents all of it; variables may
   stand anywhere.
+- Scripts are completed as you type: what `pm` and the assertions have, the names
+  of variables, requests and libraries, the fields of the last response, and
+  snippets such as `test status`. Point at a word to read what it is for. Syntax
+  errors are marked before you send.
 - JSON responses can be folded and shown as a table. Hover a line for its path;
   click its text to copy it.
 - Cmd+F finds text in a response, in upper or lower case. Enter and Shift+Enter step

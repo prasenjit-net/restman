@@ -317,3 +317,53 @@ async fn users_of_one_engine_do_not_see_each_others_globals() {
     }
     assert_eq!(host.console, ["log: undefined", "log: undefined"]);
 }
+
+#[tokio::test]
+async fn checking_agrees_with_running() {
+    for source in [
+        "",
+        "pm.test('a', () => {});",
+        "const a = await Promise.resolve(1);",
+        "with ({b: 1}) { b; }",
+        "let y = 1; { let y = 2; }",
+        "missing();",
+        "let a; let a;",
+        "import x from 'y'",
+        "const x;",
+        "a b",
+        "pm.test('a', () => {",
+        "'open",
+    ] {
+        let (outcome, _) = run(source).await;
+        let refused = outcome.failures.iter().any(|f| f.kind == "SyntaxError");
+        assert_eq!(check(source).is_some(), refused, "{source}");
+    }
+}
+
+#[test]
+fn syntax_errors_say_where_they_are() {
+    // `|` is where the error is.
+    for (marked, message) in [
+        ("let a = 1;\nlet b = |;\n", "unexpected token"),
+        ("let é = '😀'; |= 3", "unexpected token"),
+        ("|😀 = 3", "unexpected character"),
+        ("let a = 1;\r\nlet b = |'abc\r\nc();", "end of string"),
+        ("pm.|", "expecting field name"),
+        ("if (x) {\n  y();\n|", "unexpected token"),
+    ] {
+        let error = check(&marked.replace('|', "")).expect(marked);
+        assert_eq!(error.at, marked.find('|').unwrap(), "{marked}: {error:?}");
+        assert!(error.message.contains(message), "{error:?}");
+    }
+}
+
+#[test]
+fn checking_never_hangs() {
+    let started = std::time::Instant::now();
+    assert_eq!(check("}); while (true); (function () {"), None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(check("let b = ;").is_some(), "it still works afterwards");
+    // Too much for the engine, but not a mistake.
+    assert_eq!(check(&"(".repeat(100_000)), None);
+    assert!(check("let b = ;").is_some());
+}

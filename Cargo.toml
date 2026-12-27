@@ -73,6 +73,7 @@ winit = { version = "0.30", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
+restman-sandbox = { path = "crates/sandbox" }
 restman-test-server = { path = "crates/test-server" }
 tempfile = "3"
 egui_kittest = { version = "0.38", features = ["wgpu"] }

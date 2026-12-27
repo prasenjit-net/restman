@@ -17,7 +17,7 @@ fn token_color(token: Token) -> Color32 {
     match token {
         Token::Plain => colors.ink,
         Token::Key => colors.key,
-        Token::Text => colors.string,
+        Token::Text | Token::Pattern => colors.string,
         Token::Number => colors.number,
         Token::Keyword => colors.keyword,
         Token::Comment => colors.comment,

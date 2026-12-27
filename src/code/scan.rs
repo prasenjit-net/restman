@@ -9,6 +9,7 @@ pub(super) enum Place {
     Code,
     /// A string, given with its quotes.
     Text(Range<usize>),
+    /// Or a regular expression.
     Comment,
     Reference,
 }
@@ -67,6 +68,9 @@ impl<'a> Scan<'a> {
                 Token::Comment if inside || (at_end && !content.ends_with("*/")) => {
                     return Place::Comment;
                 }
+                Token::Pattern if inside || (at_end && !is_closed_pattern(content)) => {
+                    return Place::Comment;
+                }
                 Token::Reference if inside => return Place::Reference,
                 _ => {}
             }
@@ -110,10 +114,21 @@ pub(super) fn is_closed(literal: &str) -> bool {
     closed
 }
 
+/// Whether a regular expression has its closing slash.
+pub(super) fn is_closed_pattern(literal: &str) -> bool {
+    let end = literal.trim_end_matches(|flag: char| flag.is_ascii_alphabetic());
+    let end = end.strip_suffix('/').filter(|content| content.len() > 1);
+    // An odd number of backslashes makes the last slash part of it.
+    end.is_some_and(|content| {
+        let content = content.as_bytes().iter().rev();
+        content.take_while(|&&byte| byte == b'\\').count() % 2 == 0
+    })
+}
+
 /// The brackets or tag names that belong together, if the cursor is at one.
 pub(crate) fn matching(text: &str, cursor: usize, language: Language) -> Option<[Range<usize>; 2]> {
     match language {
-        Language::Json | Language::JavaScript | Language::GraphQl => {
+        Language::Json | Language::JavaScript | Language::Script | Language::GraphQl => {
             let next = text[cursor..].starts_with(['{', '}', '[', ']', '(', ')']);
             let last = text[..cursor].ends_with(['{', '}', '[', ']', '(', ')']);
             if !next && !last {

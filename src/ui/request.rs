@@ -3,15 +3,17 @@ use super::{
     Page, editor,
     fields::{self, AuthContext, Table, padded},
     icons::{self, Icon},
-    suggest, syntax,
+    suggest::{self, Source},
+    syntax,
     theme::{self, colors},
     widgets,
 };
 use crate::{
     app::{Command, LoadCommand, OpenCollection, Section, Subject, Tab, keep_in_collection},
+    code::script::Surroundings,
     format::Language,
     model::{Place, inherited_auth, item_at_mut},
-    sender::changes,
+    sender::{Exchange, changes},
 };
 use eframe::egui::{
     self, Align2, ComboBox, Id, Key, Popup, RichText, ScrollArea, Sense, Stroke, StrokeKind,
@@ -349,8 +351,11 @@ pub(crate) fn sections(
                 }
             }
         }
-        Section::PreRequest => script(ui, id, &mut item.event, "prerequest"),
-        Section::Tests => script(ui, id, &mut item.event, "test"),
+        Section::PreRequest | Section::Tests => {
+            let after = tab.section == Section::Tests;
+            let around = surroundings(page, after, tab.reply.as_ref());
+            script(ui, id, &mut item.event, &around)
+        }
     }
 }
 
@@ -424,8 +429,10 @@ pub(crate) fn container(
     }
     headline(ui, &mut tab.section, &headings);
     changed |= match tab.section {
-        Section::PreRequest => script(ui, id, events, "prerequest"),
-        Section::Tests => script(ui, id, events, "test"),
+        Section::PreRequest | Section::Tests => {
+            let after = tab.section == Section::Tests;
+            script(ui, id, events, &surroundings(page, after, None))
+        }
         Section::Variables if path.is_empty() => {
             let (rows, session) = (&mut content.variable, &mut open.session);
             scrolled(ui, |ui| {
@@ -557,21 +564,28 @@ fn params(ui: &mut Ui, id: Id, item: &mut RequestItem, variables: &Variables) ->
     changed
 }
 
-fn script(ui: &mut Ui, id: Id, events: &mut Vec<Event>, listen: &str) -> bool {
-    let mut source = script_source(events, listen);
-    let hint = if listen == "test" {
-        "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));"
+/// What a script can refer to, given the last response to its request.
+fn surroundings<'a>(page: &'a Page, after: bool, reply: Option<&'a Exchange>) -> Surroundings<'a> {
+    let response = reply.and_then(|reply| reply.response.as_ref());
+    Surroundings {
+        after,
+        variables: page.variables,
+        requests: &page.requests,
+        body: reply.map(|reply| &reply.body),
+        headers: response.map_or(&[], |response| &response.headers),
+    }
+}
+
+fn script(ui: &mut Ui, id: Id, events: &mut Vec<Event>, around: &Surroundings) -> bool {
+    let (listen, hint) = if around.after {
+        let hint = "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));";
+        ("test", hint)
     } else {
-        "pm.variables.set(\"time\", Date.now());"
+        ("prerequest", "pm.variables.set(\"time\", Date.now());")
     };
-    let changed = editor::show(
-        ui,
-        id.with(listen),
-        &mut source,
-        Language::JavaScript,
-        hint,
-        None,
-    );
+    let mut source = script_source(events, listen);
+    let help = Source::script(around);
+    let changed = editor::show(ui, id.with(listen), &mut source, help, hint);
     if changed {
         set_script_source(events, listen, &source);
     }
@@ -676,8 +690,13 @@ fn body(
         "raw" => {
             let language = language_of(body);
             let mut text = body.raw.clone().unwrap_or_default();
-            let changed =
-                editor::show(ui, id.with("raw"), &mut text, language, "", Some(variables));
+            let changed = editor::show(
+                ui,
+                id.with("raw"),
+                &mut text,
+                Source::of(language, variables),
+                "",
+            );
             if changed {
                 body.raw = Some(text);
             }
@@ -780,7 +799,8 @@ fn graphql(ui: &mut Ui, id: Id, content: &mut Value, variables: &Variables) -> b
             ui.allocate_ui_with_layout(half, layout, |ui| {
                 ui.set_min_size(half);
                 let mut text = display_value(&content[key]);
-                if editor::show(ui, id.with(key), &mut text, language, hint, Some(variables)) {
+                let source = Source::of(language, variables);
+                if editor::show(ui, id.with(key), &mut text, source, hint) {
                     content[key] = text.into();
                     changed = true;
                 }

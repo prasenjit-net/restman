@@ -10,8 +10,24 @@ use crate::format::{Language, Token};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub(crate) name: String,
+    /// What to show next to it. None for secrets, which stay hidden.
+    pub(crate) value: Option<String>,
     pub(crate) kind: &'static str,
+    /// What it is for, where the name does not tell.
+    pub(crate) about: &'static str,
     pub(crate) edit: Edit,
+}
+
+impl Choice {
+    pub(crate) fn new(name: impl Into<String>, edit: Edit) -> Self {
+        Self {
+            name: name.into(),
+            value: Some(String::new()),
+            kind: "",
+            about: "",
+            edit,
+        }
+    }
 }
 
 /// What fits at the cursor, and where it would start.
@@ -80,9 +96,8 @@ fn json(text: &str, cursor: usize) -> Option<(usize, Vec<Choice>)> {
             let rest = if colon { "\"" } else { "\": " };
             let choices = fitting(names, &text[start..cursor]).into_iter();
             let choices = choices.map(|name| Choice {
-                name: name.into(),
                 kind: "property",
-                edit: Edit::new(start..end, format!("{name}{rest}"), 0),
+                ..Choice::new(name, Edit::new(start..end, format!("{name}{rest}"), 0))
             });
             Some((start, choices.collect()))
         }
@@ -102,9 +117,8 @@ fn json(text: &str, cursor: usize) -> Option<(usize, Vec<Choice>)> {
             let words = ["true", "false", "null"].into_iter();
             let words = words.filter(|word| word.starts_with(typed));
             let choices = fitting(words, typed).into_iter().map(|name| Choice {
-                name: name.into(),
                 kind: "value",
-                edit: Edit::new(start..cursor, name, 0),
+                ..Choice::new(name, Edit::new(start..cursor, name, 0))
             });
             Some((start, choices.collect()))
         }
@@ -144,9 +158,8 @@ fn xml(text: &str, cursor: usize) -> Option<(usize, Vec<Choice>)> {
         let names = names.filter(|name| !name.is_empty());
         let choices = fitting(names, &text[name.start..cursor]).into_iter();
         let choices = choices.map(|found| Choice {
-            name: found.into(),
             kind: "tag",
-            edit: Edit::new(name.clone(), found, 0),
+            ..Choice::new(found, Edit::new(name.clone(), found, 0))
         });
         return Some((name.start, choices.collect()));
     }
@@ -166,13 +179,15 @@ fn xml(text: &str, cursor: usize) -> Option<(usize, Vec<Choice>)> {
         .filter(|name| !there(name));
     let start = attribute.name.start;
     let choices = fitting(names, &text[start..cursor]).into_iter();
-    let choices = choices.map(|found| Choice {
-        name: found.into(),
-        kind: "attribute",
-        edit: match attribute.value {
+    let choices = choices.map(|found| {
+        let edit = match attribute.value {
             Some(_) => Edit::new(attribute.name.clone(), found, 0),
             None => Edit::new(attribute.name.clone(), format!("{found}=\"\""), 1),
-        },
+        };
+        Choice {
+            kind: "attribute",
+            ..Choice::new(found, edit)
+        }
     });
     Some((start, choices.collect()))
 }

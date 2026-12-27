@@ -24,7 +24,7 @@ mod widgets;
 mod wire;
 
 use crate::{
-    app::{Command, RestmanApp, Subject, Tab, environment_name},
+    app::{Command, OpenCollection, RestmanApp, Section, Subject, Tab, environment_name},
     format::shortened,
     model::{Place, ancestors, item_at, item_at_mut},
     workspace::Layout as Panes,
@@ -484,7 +484,14 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         inherited: String::new(),
         variables: &variables,
         session: &session,
+        requests: Vec::new(),
     };
+    // Only scripts need them.
+    let requests = |open: &OpenCollection| -> Vec<String> {
+        let requests = open.content().requests().into_iter();
+        requests.filter_map(|item| item.name.clone()).collect()
+    };
+    let scripting = matches!(tab.section, Section::PreRequest | Section::Tests);
     let mut changed = false;
     match tab.subject.clone() {
         Subject::Environment(id) => {
@@ -502,6 +509,9 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
                     Some(open) if several => format!("Draft for {}", open.content().name()),
                     _ => "Drafts".into(),
                 }];
+                if let Some(open) = open.filter(|_| scripting) {
+                    page.requests = requests(open);
+                }
                 page.inherited = match open {
                     Some(open) => request::inherited_text(open, &[]),
                     None => "There is no collection to inherit from, so nothing is sent.".into(),
@@ -538,6 +548,9 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
             let Some(open) = open.find(|open| open.id == place.collection) else {
                 return;
             };
+            if scripting {
+                page.requests = requests(open);
+            }
             page.within = ancestors(open.content(), &place.path);
             page.inherited = request::inherited_text(open, &place.path);
             let item = item_at_mut(&mut open.file.document.content.item, &place.path);
@@ -576,6 +589,8 @@ pub(crate) struct Page<'a> {
     pub(crate) inherited: String,
     pub(crate) variables: &'a Variables,
     pub(crate) session: &'a Session<'a>,
+    /// The names of the requests in the collection, where scripts are shown.
+    pub(crate) requests: Vec<String>,
 }
 
 /// A request, the wire, and its response.

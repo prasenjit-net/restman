@@ -1,17 +1,23 @@
 //! The list that opens while something is typed that could be completed: a
-//! variable after `{{`, or a name that a body has elsewhere.
+//! variable after `{{`, a name that a body has elsewhere, or what a script can
+//! use. Also the line that tells what a function in a script takes.
 
 use super::{
     editor::{apply, selection},
     theme::{self, colors},
 };
 use crate::{
-    code::{Edit, choices},
+    code::{
+        Edit, choices,
+        script::{self, Hint, Surroundings},
+    },
     format::Language,
 };
 use eframe::egui::{
     self, Align, Area, Context, EventFilter, Frame, Id, Key, Label, Layout, Modifiers, Order, Rect,
-    Response, RichText, Sense, Ui, vec2,
+    Response, RichText, ScrollArea, Sense, Ui, pos2,
+    text::{LayoutJob, TextFormat},
+    vec2,
 };
 use restman_collection::display_value;
 use restman_engine::{DYNAMIC_VARIABLES, Variables};
@@ -19,6 +25,7 @@ use restman_engine::{DYNAMIC_VARIABLES, Variables};
 const LIMIT: usize = 8;
 const VALUE_WIDTH: usize = 80;
 const ROW_HEIGHT: f32 = 24.0;
+const ABOUT_HEIGHT: f32 = 26.0;
 
 /// Something that fits what has been typed.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +34,8 @@ pub(crate) struct Suggestion {
     /// None for secrets, which stay hidden.
     pub value: Option<String>,
     pub source: &'static str,
+    /// What it is for, where the name does not tell.
+    pub about: &'static str,
 }
 
 /// The reference the cursor is in, as byte offsets into the text.
@@ -48,9 +57,20 @@ struct State {
     /// The start of the reference for which Escape closed the list.
     dismissed: Option<usize>,
     selected: usize,
-    rows: Vec<Rect>,
-    /// A row was pressed; the field keeps the focus until the button is up.
+    /// How far the list is scrolled, and whether the selected row has to be
+    /// scrolled to.
+    offset: f32,
+    reveal: bool,
+    /// The rows that can be seen, with their place in the list.
+    rows: Vec<(usize, Rect)>,
+    /// Where the list is.
+    space: Option<Rect>,
+    /// The list was pressed; the field keeps the focus until the button is up.
     pressed: bool,
+    /// The start of the arguments being typed, for which there is a hint.
+    hinted: Option<usize>,
+    /// The start of the arguments for which Escape closed the hint.
+    unhinted: Option<usize>,
 }
 
 /// The `{{` reference the cursor is in, if any.
@@ -99,6 +119,7 @@ pub(crate) fn suggestions(variables: &Variables, typed: &str) -> Vec<Suggestion>
                 name: name.clone(),
                 value: (!secret).then(|| display_value(value)),
                 source,
+                about: "",
             });
         }
     }
@@ -117,6 +138,7 @@ pub(crate) fn suggestions(variables: &Variables, typed: &str) -> Vec<Suggestion>
             name,
             value: Some("new for every use".into()),
             source: "built-in",
+            about: "",
         }));
     }
     found
@@ -130,16 +152,33 @@ fn complete(open: Open, name: &str) -> Edit {
 /// Where suggestions come from.
 #[derive(Clone, Copy)]
 pub(crate) struct Source<'a> {
-    pub(crate) variables: Option<&'a Variables>,
+    variables: Option<&'a Variables>,
     pub(crate) language: Language,
+    /// For scripts, what they can refer to.
+    pub(crate) script: Option<&'a Surroundings<'a>>,
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn of(language: Language, variables: &'a Variables) -> Self {
+        Self {
+            variables: Some(variables),
+            language,
+            script: None,
+        }
+    }
+
+    pub(crate) fn script(around: &'a Surroundings<'a>) -> Self {
+        Self {
+            variables: Some(around.variables),
+            language: Language::Script,
+            script: Some(around),
+        }
+    }
 }
 
 impl<'a> From<&'a Variables> for Source<'a> {
     fn from(variables: &'a Variables) -> Self {
-        Self {
-            variables: Some(variables),
-            language: Language::Plain,
-        }
+        Self::of(Language::Plain, variables)
     }
 }
 
@@ -152,23 +191,29 @@ struct Offer {
 
 impl Source<'_> {
     fn offer(self, text: &str, cursor: usize) -> Option<Offer> {
-        if let Some(open) = open_reference(text, cursor) {
+        let filled = |around| script::has_references(text, cursor, around);
+        let reference = open_reference(text, cursor);
+        if let Some(open) = reference.filter(|_| self.script.is_none_or(filled)) {
             let options = suggestions(self.variables?, &text[open.start..open.cursor]);
-            let edits = options.iter().take(LIMIT);
+            let edits = options.iter();
             return Some(Offer {
                 start: open.start,
                 edits: edits.map(|option| complete(open, &option.name)).collect(),
                 options,
             });
         }
-        let (start, choices) = choices(text, cursor, self.language)?;
+        let (start, choices) = match self.script {
+            Some(around) => script::choices(text, cursor, around),
+            None => choices(text, cursor, self.language),
+        }?;
         let (options, edits) = choices
             .into_iter()
             .map(|choice| {
                 let option = Suggestion {
                     name: choice.name,
-                    value: Some(String::new()),
+                    value: choice.value,
                     source: choice.kind,
+                    about: choice.about,
                 };
                 (option, choice.edit)
             })
@@ -196,12 +241,26 @@ fn store(ctx: &Context, id: Id, state: State) {
     ctx.data_mut(|data| data.insert_temp(id.with("suggest"), state));
 }
 
+/// Whether there is something to choose from.
+pub(crate) fn is_open(ctx: &Context, id: Id) -> bool {
+    !state(ctx, id).rows.is_empty()
+}
+
 /// Handle the keys and clicks that choose from the list. Call before the field
 /// is added, so the keys do not reach it. Returns whether the text changed.
 pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, source: Source<'_>) -> bool {
     let ctx = ui.ctx();
     let mut state = state(ctx, id);
-    if state.listed.is_none() || !ui.memory(|memory| memory.has_focus(id)) {
+    if !ui.memory(|memory| memory.has_focus(id)) {
+        return false;
+    }
+    let escape = |ui: &Ui| ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+    if state.rows.is_empty() && state.hinted.is_some() && escape(ui) {
+        state.unhinted = state.hinted.take();
+        store(ctx, id, state);
+        return false;
+    }
+    if state.listed.is_none() {
         return false;
     }
     let Some(offer) = offer(ctx, id, text, source)
@@ -213,13 +272,17 @@ pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, source: Source<'_>) -> 
         let pointer = &input.pointer;
         pointer.primary_pressed().then(|| pointer.interact_pos())
     });
+    let press = press.flatten();
     let mut picked = press
-        .flatten()
-        .and_then(|at| state.rows.iter().position(|row| row.contains(at)));
-    state.pressed = picked.is_some();
+        .and_then(|at| state.rows.iter().find(|(_, row)| row.contains(at)))
+        .map(|(index, _)| *index);
+    if let (Some(at), Some(space)) = (press, state.space) {
+        state.pressed = space.contains(at);
+    }
     if picked.is_none() {
-        let count = offer.edits.len().min(LIMIT);
+        let count = offer.edits.len();
         state.selected = state.selected.min(count - 1);
+        let before = state.selected;
         let pressed = |key: Key| ui.input_mut(|input| input.consume_key(Modifiers::NONE, key));
         if pressed(Key::ArrowDown) {
             state.selected = (state.selected + 1) % count;
@@ -231,6 +294,7 @@ pub(crate) fn before(ui: &Ui, id: Id, text: &mut String, source: Source<'_>) -> 
         } else if pressed(Key::Enter) || pressed(Key::Tab) {
             picked = Some(state.selected);
         }
+        state.reveal |= state.selected != before;
     }
     let edit = picked.and_then(|index| offer.edits.get(index));
     if let Some(edit) = edit {
@@ -260,6 +324,7 @@ pub(crate) fn after(
         state.pressed = ui.input(|input| input.pointer.any_down());
     }
     state.rows.clear();
+    state.space = None;
     let focused = ui.memory(|memory| memory.has_focus(id));
     // Looking through a long text is only worth it when it matters.
     let needed = focused && (typed || state.listed.is_some() || state.dismissed.is_some());
@@ -270,6 +335,7 @@ pub(crate) fn after(
     }
     if typed {
         state.selected = 0;
+        state.reveal = true;
         state.listed = start.filter(|_| state.dismissed.is_none());
     } else if state.listed != start {
         state.listed = None;
@@ -279,18 +345,100 @@ pub(crate) fn after(
         .map(|offer| offer.options)
         .unwrap_or_default();
     if !options.is_empty() {
-        // Tab and Escape are for the list, not for leaving the field.
-        let filter = EventFilter {
-            tab: true,
-            escape: true,
-            horizontal_arrows: true,
-            vertical_arrows: true,
-        };
-        ui.memory_mut(|memory| memory.set_focus_lock_filter(id, filter));
+        keep_keys(ui, id);
         let width = field.rect.width().clamp(260.0, 460.0);
-        state.rows = list(ctx, id, anchor, width, &options, state.selected);
+        list(ctx, id, anchor, width, &options, &mut state);
     }
     store(ctx, id, state);
+}
+
+/// Tab and Escape are for what is open, not for leaving the field.
+fn keep_keys(ui: &Ui, id: Id) {
+    let filter = EventFilter {
+        tab: true,
+        escape: true,
+        horizontal_arrows: true,
+        vertical_arrows: true,
+    };
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(id, filter));
+}
+
+/// While the arguments of a function are typed, show what it takes above their
+/// line. Call after [`after`]. `place` tells where a position is on the screen.
+pub(crate) fn arguments(
+    ui: &Ui,
+    id: Id,
+    typed: bool,
+    text: &str,
+    source: Source<'_>,
+    place: impl Fn(usize) -> Rect,
+) {
+    let ctx = ui.ctx();
+    let mut state = state(ctx, id);
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    if !(typed || state.hinted.is_some() || state.unhinted.is_some()) {
+        return;
+    }
+    let cursor = selection(ctx, id, text).filter(|selection| focused && selection.is_empty());
+    let hint = source
+        .script
+        .zip(cursor.clone())
+        .and_then(|(around, cursor)| {
+            let hint = script::hint(text, cursor.start, around)?;
+            Some((hint, place(cursor.start)))
+        });
+    let start = hint.as_ref().map(|(hint, _)| hint.start);
+    if state.unhinted != start {
+        state.unhinted = None;
+    }
+    if typed {
+        state.hinted = start.filter(|_| state.unhinted.is_none());
+    } else if state.hinted != start {
+        state.hinted = None;
+    }
+    if let Some((hint, caret)) = hint.filter(|_| state.hinted.is_some()) {
+        let covered = state.rows.first();
+        if covered.is_none_or(|(_, row)| row.top() > caret.top()) {
+            let left = place(hint.start).left().min(caret.left());
+            keep_keys(ui, id);
+            show_hint(ctx, id, pos2(left, caret.top()), &hint);
+        }
+    }
+    store(ctx, id, state);
+}
+
+fn show_hint(ctx: &Context, id: Id, at: egui::Pos2, hint: &Hint) {
+    let colors = colors();
+    let area = Area::new(id.with("arguments"))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(at - vec2(0.0, 2.0));
+    area.show(ctx, |ui| {
+        Frame::popup(ui.style()).show(ui, |ui| {
+            let mut line = LayoutJob::default();
+            let mut add = |text: &str, bold: bool| {
+                let (font, color) = if bold {
+                    (theme::mono_bold(12.0), colors.accent_text)
+                } else {
+                    (theme::mono(12.0), colors.dim)
+                };
+                line.append(text, 0.0, TextFormat::simple(font, color));
+            };
+            add(&format!("{}(", hint.name), false);
+            for (index, name) in hint.takes.iter().enumerate() {
+                if index > 0 {
+                    add(", ", false);
+                }
+                add(name, index == hint.current);
+            }
+            add(")", false);
+            ui.add(Label::new(line).extend());
+            ui.add_space(4.0);
+            let about = RichText::new(hint.about).font(theme::sans(12.0));
+            ui.add(Label::new(about.color(colors.ink)).extend());
+        });
+    });
 }
 
 /// Draw the list below `anchor`, or above it where there is no room.
@@ -300,12 +448,13 @@ fn list(
     anchor: Rect,
     width: f32,
     options: &[Suggestion],
-    selected: usize,
-) -> Vec<Rect> {
+    state: &mut State,
+) {
     let colors = colors();
-    let mut rows = Vec::new();
+    let more = options.len() > LIMIT;
+    let explained = options.iter().any(|option| !option.about.is_empty());
     let lines = options.len().min(LIMIT + 1) as f32;
-    let height = lines * (ROW_HEIGHT + 8.0) + 16.0;
+    let height = lines * ROW_HEIGHT + 24.0 + if explained { ABOUT_HEIGHT } else { 0.0 };
     let above = anchor.bottom() + height > ctx.content_rect().bottom() && anchor.top() > height;
     let (pivot, at) = if above {
         let at = anchor.left_top() - vec2(0.0, 2.0);
@@ -318,33 +467,56 @@ fn list(
         .order(Order::Tooltip)
         .pivot(pivot)
         .fixed_pos(at);
-    area.show(ctx, |ui| {
+    let shown = area.show(ctx, |ui| {
         Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(width);
-            for (index, option) in options.iter().take(LIMIT).enumerate() {
-                let size = vec2(ui.available_width(), ROW_HEIGHT);
-                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                // Enter takes the selected row, so the hovered one is fainter.
-                if index == selected {
-                    ui.painter().rect_filled(rect, 4.0, colors.selected);
-                } else if response.hovered() {
-                    let fill = colors.selected.gamma_multiply(0.4);
-                    ui.painter().rect_filled(rect, 4.0, fill);
-                }
-                row(ui, rect.shrink2(vec2(8.0, 0.0)), option);
-                rows.push(rect);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let visible = ROW_HEIGHT * options.len().min(LIMIT) as f32;
+            if std::mem::take(&mut state.reveal) {
+                let top = state.selected as f32 * ROW_HEIGHT;
+                let first = (top + ROW_HEIGHT - visible).max(0.0);
+                state.offset = state.offset.clamp(first, top.max(first));
             }
-            if options.len() > LIMIT {
-                let more = format!("{} more; type to narrow the list", options.len() - LIMIT);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    let more = RichText::new(more).font(theme::sans(11.0));
-                    ui.label(more.color(colors.faint));
+            let output = ScrollArea::vertical()
+                .id_salt("rows")
+                .max_height(visible)
+                .vertical_scroll_offset(state.offset)
+                .show_rows(ui, ROW_HEIGHT, options.len(), |ui, shown| {
+                    for index in shown {
+                        let size = vec2(ui.available_width(), ROW_HEIGHT);
+                        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                        // Enter takes the selected row, so the hovered one is fainter.
+                        if index == state.selected {
+                            ui.painter().rect_filled(rect, 4.0, colors.selected);
+                        } else if response.hovered() {
+                            let fill = colors.selected.gamma_multiply(0.4);
+                            ui.painter().rect_filled(rect, 4.0, fill);
+                        }
+                        row(ui, rect.shrink2(vec2(8.0, 0.0)), &options[index]);
+                        state.rows.push((index, rect.intersect(ui.clip_rect())));
+                    }
                 });
+            state.offset = output.state.clamped_offset().y;
+            let small = |ui: &mut Ui, text: &str, height: f32| {
+                let size = vec2(ui.available_width(), height);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let layout = Layout::left_to_right(Align::Center);
+                let rect = rect.shrink2(vec2(8.0, 0.0));
+                let mut line = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+                let text = RichText::new(text).font(theme::sans(11.0));
+                line.add(Label::new(text.color(colors.dim)).truncate());
+            };
+            if explained {
+                let selected = options.get(state.selected);
+                small(ui, selected.map_or("", |option| option.about), ABOUT_HEIGHT);
+            }
+            if more {
+                let more = format!("{} more; type to narrow the list", options.len() - LIMIT);
+                small(ui, &more, ROW_HEIGHT);
             }
         });
     });
-    rows
+    state.space = Some(shown.response.rect);
 }
 
 fn row(ui: &mut Ui, rect: Rect, option: &Suggestion) {
