@@ -361,7 +361,15 @@ impl Report {
         self.total = progress.total;
         self.requests = progress.requests;
         self.by_scripts = Some(progress.by_scripts).filter(|sent| sent.count > 0);
-        self.timeline.push(progress.moment);
+        // After an hour, a moment is longer than a second. It is sent again
+        // and again while it grows.
+        let moment = progress.moment;
+        let start = moment.seconds - moment.length;
+        let before = |last: &Moment| last.seconds <= start + 0.001;
+        while self.timeline.last().is_some_and(|last| !before(last)) {
+            self.timeline.pop();
+        }
+        self.timeline.push(moment);
     }
 
     /// Where the test is now, without what is only needed at the end.
@@ -422,5 +430,31 @@ impl Request {
             percentiles: total.percentiles.clone(),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_growing_moment_replaces_itself() {
+        let mut report = Report::default();
+        for (seconds, length) in [(1.0, 1.0), (2.0, 1.0), (3.0, 1.0), (4.0, 2.0), (5.0, 1.0)] {
+            report.go_on(Progress {
+                moment: Moment {
+                    seconds,
+                    length,
+                    ..Moment::default()
+                },
+                ..Progress::default()
+            });
+        }
+        let ends: Vec<_> = report
+            .timeline
+            .iter()
+            .map(|moment| moment.seconds)
+            .collect();
+        assert_eq!(ends, [1.0, 2.0, 4.0, 5.0]);
     }
 }
