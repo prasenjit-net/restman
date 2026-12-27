@@ -244,21 +244,23 @@ Restman app                                  restman load (one per test)
     stop  ── "stop" ──────────────────────▶ stdin
     live view ◀── one line of JSON a second ── stdout
     if it breaks ◀── error text ───────────── stderr
-    report ◀───────── report file ──────────── written at the end
+    report ◀───────── its last line ────────── also saved as a file
 ```
 
 **The app never calls the load engine.** A test cannot slow down or crash the
 window, and each test has its own memory and script engines.
 
 - **Starting:** the app runs its own executable (`current_exe`) with
-  `load --controlled --report FILE`. `--controlled` is a hidden switch: read the
-  settings and commands from stdin, report as `--progress json`.
+  `load --controlled`, a hidden switch: read the settings and commands from
+  stdin, and write messages to stdout. The file for the report is one of the
+  settings.
 - **Settings through stdin**, not switches or temporary files. Other programs
   can see the switches of a process, and these settings can contain tokens and
-  passwords. It also lets the app test a collection with unsaved changes; the
-  line then holds the collection itself instead of a path.
-- **Messages:** `started`, `progress`, `warning` and `finished`, each with the
-  protocol version.
+  passwords. The line holds the collection itself, with unsaved changes and
+  values set by scripts, and the cookies and tokens the app has.
+- **Messages:** `started` with what is known of the report, `progress` every
+  second, `finished` with the whole report, or `error`. The report has the
+  version.
 - **Stopping:** `stop` works on all systems. Windows has no equivalent of
   Ctrl-C for a process without a console. If the process has not ended 5 s after
   the grace period, *Force stop* appears and kills it.
@@ -311,8 +313,8 @@ a collection or folder.
   and values under the pointer.
 - **Open report…** shows a report written by the command line, for example in
   CI.
-- **Finished tests stay** in the list after a restart. Reports are stored next
-  to the history, readable only by the user's account. The app asks for failure
+- **Finished tests stay** in the list after a restart, the latest 100 of them.
+  Reports are stored next to the history, readable only by the user's account. The app asks for failure
   details, as it is where people look into failures.
 - Starting a second test while one runs shows a note: tests on one computer
   share its CPU and network, and can distort each other's results.
@@ -440,7 +442,7 @@ part, and works.
 Measured: 1,873 requests a second, with p50 53 ms and p95 56 ms. k6 found 1,890,
 53 ms and 55 ms. With 50 users and scripts, memory stayed around 400 MB.
 
-### 3. Load tab
+### 3. Load tab — done
 
 Everything under *The app and the command*.
 

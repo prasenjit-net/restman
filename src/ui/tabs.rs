@@ -90,6 +90,7 @@ fn tab(ui: &mut Ui, app: &RestmanApp, index: usize, tab: &Tab, commands: &mut Ve
         let icon = match tab.subject {
             Subject::Environment(_) => Icon::Variables,
             Subject::Runner => Icon::Run,
+            Subject::Load => Icon::Load,
             _ => Icon::Folder,
         };
         icons::paint(ui.painter(), pos2(left + 7.0, center), 14.0, icon, color);

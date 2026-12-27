@@ -91,6 +91,11 @@ impl Storage {
         self.load("settings.json").unwrap_or_default()
     }
 
+    /// The folder for reports of load tests.
+    pub(crate) fn load_tests(&self) -> PathBuf {
+        self.directory.join("load-tests")
+    }
+
     /// None if there is nothing usable, such as on the first start.
     fn load<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
         let text = fs::read_to_string(self.directory.join(name)).ok()?;

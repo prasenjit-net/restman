@@ -8,7 +8,7 @@ use super::{
     widgets,
 };
 use crate::{
-    app::{Command, OpenCollection, Section, Subject, Tab, keep_in_collection},
+    app::{Command, LoadCommand, OpenCollection, Section, Subject, Tab, keep_in_collection},
     format::Language,
     model::{Place, inherited_auth, item_at_mut},
     sender::changes,
@@ -395,6 +395,9 @@ pub(crate) fn container(
         }
         if widgets::small_icon(ui, Icon::Run, "Run these requests").clicked() {
             commands.push(Command::SetUpRun(place.clone()));
+        }
+        if widgets::small_icon(ui, Icon::Load, "Load test these requests").clicked() {
+            commands.push(Command::Load(LoadCommand::SetUp(place.clone())));
         }
     });
     if changed {

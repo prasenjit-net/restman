@@ -2,6 +2,7 @@ use crate::{
     files::{OpenFile, Stored},
     format::shortened,
     history::History,
+    load::sessions::Loads,
     model::{
         Change, ItemPath, Place, inherited_auth, insert_item, item_at, item_at_mut, move_item,
         remove_item,
@@ -29,6 +30,7 @@ use std::{
 };
 
 pub(crate) use deleted::Deleted;
+pub(crate) use loads::{Intent, LoadCommand};
 
 /// Variables set by scripts. They apply until the app closes and only reach a
 /// file when the user says so, since they are often access tokens.
@@ -61,6 +63,8 @@ pub(crate) enum Subject {
     /// A request that is in no collection.
     Draft(u64),
     Runner,
+    /// Load tests.
+    Load,
 }
 
 impl Subject {
@@ -69,7 +73,7 @@ impl Subject {
             Self::Item(place) => Some(FileId::Collection(place.collection)),
             Self::Environment(id) => Some(FileId::Environment(*id)),
             Self::Draft(id) => Some(FileId::Draft(*id)),
-            Self::Runner => None,
+            Self::Runner | Self::Load => None,
         }
     }
 }
@@ -253,10 +257,19 @@ pub(crate) enum TokenNews {
 pub(crate) enum Dialog {
     Settings(Box<Settings>),
     Import(String),
-    Rename { place: Place, name: String },
+    Rename {
+        place: Place,
+        name: String,
+    },
     Delete(Place),
     Unsaved(Next),
     ChangedOnDisk(FileId),
+    /// Whether to start the load test that is set up.
+    StartLoad(Intent),
+    /// Whether to delete the report of the load test with this id.
+    DeleteLoad(u64),
+    /// Whether to stop the running load tests and quit.
+    StopLoads,
 }
 
 pub(crate) struct RestmanApp {
@@ -295,6 +308,7 @@ pub(crate) struct RestmanApp {
     pub(crate) console: Vec<ConsoleEntry>,
     pub(crate) runner: Runner,
     pub(crate) runner_view: ReplyView,
+    pub(crate) loads: Loads,
     /// None keeps nothing between sessions.
     storage: Option<Storage>,
     remembered: Workspace,
@@ -401,6 +415,7 @@ pub(crate) enum Command {
     ExportRun {
         junit: bool,
     },
+    Load(LoadCommand),
     Quit,
 }
 
@@ -446,6 +461,7 @@ impl Default for RestmanApp {
             console: Vec::new(),
             runner: Runner::default(),
             runner_view: ReplyView::default(),
+            loads: Loads::default(),
             storage: None,
             remembered: Workspace::default(),
             next_id: GLOBALS + 1,
@@ -488,6 +504,7 @@ impl RestmanApp {
         let mut app = Self {
             history: storage.history(),
             settings: storage.settings(),
+            loads: Loads::restored(storage.load_tests()),
             ..Self::default()
         };
         let mut errors = Vec::new();
@@ -632,11 +649,13 @@ impl RestmanApp {
         self.keep_tabs(|subject| match subject {
             Subject::Item(place) => place.collection != id,
             Subject::Runner => !runs,
-            Subject::Environment(_) | Subject::Draft(_) => true,
+            Subject::Environment(_) | Subject::Draft(_) | Subject::Load => true,
         });
         if runs {
             self.runner = Runner::default();
         }
+        let form = self.loads.form.take();
+        self.loads.form = form.filter(|form| form.collection != id);
         self.deleted.retain(|deleted| !deleted.is_in(id));
     }
 
@@ -663,6 +682,7 @@ impl RestmanApp {
         let own = match self.tab().map(|tab| &tab.subject) {
             Some(Subject::Item(place)) => Some(place.collection),
             Some(Subject::Runner) => Some(self.runner.scope.collection),
+            Some(Subject::Load) => self.loads.form.as_ref().map(|form| form.collection),
             Some(Subject::Draft(id)) => {
                 let draft = self.drafts.iter().find(|draft| draft.id == *id);
                 draft.and_then(|draft| draft.collection)
@@ -724,13 +744,17 @@ impl RestmanApp {
 
     /// The variables a request would see now.
     pub(crate) fn variables(&self) -> Variables {
+        self.variables_with(self.current())
+    }
+
+    /// The variables of requests in this collection.
+    fn variables_with(&self, current: Option<&OpenCollection>) -> Variables {
         let scope = |id: Option<u64>| {
             let open = self.environment(id?)?;
             let scope = Variables::environment_scope(&open.file.document.content);
             Some(overlaid(scope, &open.session))
         };
         let environment = scope(self.environment).unwrap_or_default();
-        let current = self.current();
         let variables = current.map_or(&[][..], |open| &open.content().variable);
         let collection = current.map_or_else(Scope::new, |open| {
             overlaid(Variables::collection_scope(variables), &open.session)
@@ -783,7 +807,7 @@ impl RestmanApp {
                 let draft = self.drafts.iter().find(|draft| draft.id == *id)?;
                 Some(&draft.item)
             }
-            Subject::Environment(_) | Subject::Runner => None,
+            Subject::Environment(_) | Subject::Runner | Subject::Load => None,
         }
     }
 
@@ -992,7 +1016,9 @@ impl RestmanApp {
 
     /// Do it now, or ask about unsaved changes first.
     fn go_on(&mut self, next: Next, ctx: &egui::Context) {
-        if self.at_risk(&next).is_empty() {
+        if next == Next::Quit && self.loads.active() > 0 {
+            self.dialog = Some(Dialog::StopLoads);
+        } else if self.at_risk(&next).is_empty() {
             self.finish(next, ctx);
         } else {
             self.dialog = Some(Dialog::Unsaved(next));
@@ -1206,6 +1232,7 @@ impl RestmanApp {
         if sent {
             self.remember_history();
         }
+        self.receive_loads();
         for news in self.runner.receive() {
             match news {
                 News::Execution(index) => {
@@ -1447,6 +1474,9 @@ impl RestmanApp {
                 {
                     self.runner.scope = Place::root(id);
                 }
+                if subject == Subject::Load {
+                    self.prepare_load();
+                }
                 self.show_subject(subject, preview);
             }
             Command::Activate(index) => self.active = index,
@@ -1541,6 +1571,11 @@ impl RestmanApp {
             Command::Send if self.tab().is_some_and(|tab| tab.subject == Subject::Runner) => {
                 if !matches!(self.runner.state, State::Running(_)) {
                     self.start_run(ctx);
+                }
+            }
+            Command::Send if self.tab().is_some_and(|tab| tab.subject == Subject::Load) => {
+                if self.loads.shown.is_none() {
+                    self.start_load(false, ctx);
                 }
             }
             Command::Send => self.send(ctx),
@@ -1676,6 +1711,7 @@ impl RestmanApp {
                 }
             }
             Command::ExportRun { junit } => self.export_run(junit),
+            Command::Load(command) => self.apply_load(command, ctx),
             Command::Quit => self.go_on(Next::Quit, ctx),
         }
         // Drafts live as long as their tab.
@@ -1741,7 +1777,7 @@ impl RestmanApp {
                 }
                 None => return,
             },
-            Subject::Environment(_) | Subject::Runner => return,
+            Subject::Environment(_) | Subject::Runner | Subject::Load => return,
         };
         let body = item
             .request
@@ -1829,10 +1865,10 @@ impl RestmanApp {
         let ctx = ui.ctx().clone();
         self.receive_token(&ctx);
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
-            // Close again once unsaved changes are dealt with.
-            if !self.dirty_files().is_empty() {
+            // Close again once load tests and unsaved changes are dealt with.
+            if self.loads.active() > 0 || !self.dirty_files().is_empty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.dialog = Some(Dialog::Unsaved(Next::Quit));
+                self.go_on(Next::Quit, &ctx);
             }
         }
         let mut commands = Vec::new();
@@ -2040,5 +2076,6 @@ fn json_dialog(kind: &str) -> rfd::FileDialog {
 }
 
 mod deleted;
+mod loads;
 #[cfg(test)]
 mod tests;

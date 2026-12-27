@@ -1,5 +1,6 @@
 //! Cookies as Postman's sandbox sees them: a tough-cookie store.
 use cookie_store::{Cookie, CookieDomain, CookieExpiration, CookieStore};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use time::format_description::well_known::Rfc3339;
@@ -12,6 +13,21 @@ impl std::fmt::Debug for CookieJar {
     // Cookies are credentials; keep them out of logs.
     fn fmt(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
         formatter.write_str("CookieJar")
+    }
+}
+
+/// All cookies, also those that end with the session.
+impl Serialize for CookieJar {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.lock().iter_any())
+    }
+}
+
+impl<'de> Deserialize<'de> for CookieJar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let cookies = Vec::<Cookie<'static>>::deserialize(deserializer)?;
+        let store = CookieStore::from_cookies(cookies.into_iter().map(Ok), false)?;
+        Ok(Self(Arc::new(Mutex::new(store))))
     }
 }
 
@@ -226,4 +242,35 @@ fn put(store: &mut CookieStore, cookie: Option<&Value>) -> Result<Value, String>
         .parse(&header, &url)
         .map_err(|error| invalid(error.to_string()))?;
     Ok(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_reach_another_process() {
+        let (jar, url) = (CookieJar::default(), "http://a.test/x".parse().unwrap());
+        for cookie in ["session=1; Path=/", "kept=2; Max-Age=600; HttpOnly"] {
+            jar.lock().parse(cookie, &url).unwrap();
+        }
+        let text = serde_json::to_string(&jar).unwrap();
+        let received: CookieJar = serde_json::from_str(&text).unwrap();
+        let mut cookies = received.matching(&url);
+        cookies.sort_by(|a, b| b.name.cmp(&a.name));
+        let values = cookies.iter().map(|cookie| (&*cookie.name, &*cookie.value));
+        assert_eq!(
+            values.collect::<Vec<_>>(),
+            [("session", "1"), ("kept", "2")]
+        );
+        // Fractions of a second are lost on the way.
+        assert!(cookies[0].expires.is_none() && cookies[1].expires.is_some());
+        assert!(cookies[1].http_only);
+        assert_eq!(
+            serde_json::from_str::<CookieJar>("[]")
+                .unwrap()
+                .matching(&url),
+            []
+        );
+    }
 }

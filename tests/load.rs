@@ -296,12 +296,10 @@ fn the_app_can_follow_and_stop_a_test() {
             drop(input);
         }
         let last = messages.last().unwrap();
-        assert_eq!(
-            last,
-            json!({"event": "finished", "passed": true, "stopped": true})
-        );
+        assert_eq!(last["event"], "finished");
+        assert_eq!(last["report"]["stopped"], true);
         assert_eq!(test.wait().unwrap().code(), Some(0));
-        assert_eq!(report(directory.path())["stopped"], true);
+        assert_eq!(report(directory.path()), last["report"]);
     }
 }
 

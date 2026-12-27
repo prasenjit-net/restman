@@ -84,7 +84,8 @@ pub(crate) struct SourceArgs {
     /// Set a global variable; repeatable
     #[arg(long, value_name = "KEY=VALUE", value_parser = key_value)]
     pub(crate) global_var: Vec<(String, String)>,
-    /// Run only this folder or request, by name or id; repeatable
+    /// Run only this folder or request, by name, by path such as "Users / Log in",
+    /// or by id; repeatable
     #[arg(long, value_name = "NAME")]
     pub(crate) folder: Vec<String>,
     /// Data file (JSON or CSV) with variables for each iteration

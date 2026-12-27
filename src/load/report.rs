@@ -4,7 +4,7 @@ use super::{
     values::duration_text,
 };
 use restman_engine::{LoadProgress, LoadResult, Point, ReasonKind, RequestStats};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use serde_json::{Map, Value};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -71,6 +71,7 @@ pub(crate) struct Request {
     pub(crate) per_second: f64,
     /// Bytes.
     pub(crate) received: u64,
+    #[serde(deserialize_with = "by_number")]
     pub(crate) statuses: BTreeMap<u16, u64>,
     pub(crate) average: f64,
     pub(crate) max: f64,
@@ -95,6 +96,17 @@ pub(crate) struct Request {
     pub(crate) reasons: Vec<Reason>,
     #[serde(default)]
     pub(crate) failures: Vec<Failure>,
+}
+
+/// The names in a JSON object are texts. Where a report is part of a message,
+/// they are not taken for numbers by themselves.
+fn by_number<'de, D: Deserializer<'de>>(input: D) -> Result<BTreeMap<u16, u64>, D::Error> {
+    let counts = BTreeMap::<String, u64>::deserialize(input)?;
+    let counts = counts.into_iter().map(|(status, count)| {
+        let status = status.parse().map_err(D::Error::custom)?;
+        Ok((status, count))
+    });
+    counts.collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -341,6 +353,15 @@ impl Report {
                 count(all, "request")
             )
         }
+    }
+
+    /// Follow a running test, in the app.
+    pub(crate) fn go_on(&mut self, progress: Progress) {
+        self.seconds = progress.seconds;
+        self.total = progress.total;
+        self.requests = progress.requests;
+        self.by_scripts = Some(progress.by_scripts).filter(|sent| sent.count > 0);
+        self.timeline.push(progress.moment);
     }
 
     /// Where the test is now, without what is only needed at the end.

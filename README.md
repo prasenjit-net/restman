@@ -3,8 +3,9 @@
 A native API client for Postman v2.1 collections, built with Rust and egui.
 
 Early development. The app opens, edits, sends, runs and saves collections, and
-`restman run` runs them from the command line, scripts and tests included. See
-[ROADMAP.md](ROADMAP.md) for what comes next.
+`restman run` runs them from the command line, scripts and tests included. Both
+also do [load tests](#load-tests). See [ROADMAP.md](ROADMAP.md) for what comes
+next.
 
 ![A request with its parameters, the JSON response below it and the same request as a cURL command](docs/screenshots/showcase.png)
 
@@ -71,6 +72,20 @@ fail-if:
 ```
 
 `restman load --help` lists everything. Only test servers you are allowed to.
+
+The app does the same in its Load tab. Choose *Load test…* from the menu of a
+collection, folder or request, or the gauge at the left edge:
+
+![The report of a failed load test: the broken limit, key numbers, and charts of requests and response times](docs/screenshots/load-report.png)
+
+- Each test is a process of its own, so several can run at once while you go on
+  working. Stop one with its button; quitting the app stops them all, after
+  asking.
+- Click a request in the report to see only its failures, tests, status codes
+  and response times. Point at a chart to read the values of that second.
+- The latest 100 reports are kept. *Open report…* also shows those that
+  `restman load --report` has written, for example in CI.
+- *Save as YAML…* and *Copy command* take the settings to the command line.
 
 ## In the app
 

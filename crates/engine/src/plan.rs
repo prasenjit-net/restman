@@ -26,7 +26,8 @@ impl Step<'_> {
 pub struct UnknownFolder(pub String);
 
 /// The requests of a collection in run order, limited to the named folders or
-/// requests when any are given.
+/// requests when any are given. Where several have the same name, `A / B` means
+/// the one called `B` in the folder `A`.
 pub fn plan<'a>(
     collection: &'a Collection,
     only: &[String],
@@ -85,7 +86,14 @@ impl<'a> Walk<'a, '_> {
             };
             let mut included = context.included;
             for (name, seen) in self.only.iter().zip(&mut self.seen) {
-                if name == item.name() || Some(name.as_str()) == id {
+                let here = || {
+                    let path = context.folders.iter().copied().chain([item.name()]);
+                    path.collect::<Vec<_>>().join(" / ")
+                };
+                if name == item.name()
+                    || Some(name.as_str()) == id
+                    || name.contains(" / ") && *name == here()
+                {
                     *seen = true;
                     included = true;
                 }
@@ -175,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_select_their_subtree_by_name_or_id() {
+    fn folders_select_their_subtree_by_name_path_or_id() {
         let collection = collection();
         let names = |only: &[&str]| {
             let only: Vec<_> = only.iter().map(|name| (*name).to_owned()).collect();
@@ -188,6 +196,11 @@ mod tests {
         };
         assert_eq!(names(&["Outer"]).unwrap(), ["inherits", "own"]);
         assert_eq!(names(&["own-id", "top"]).unwrap(), ["own", "top"]);
-        assert_eq!(names(&["Outer", "nope"]), Err(UnknownFolder("nope".into())));
+        assert_eq!(names(&["Outer / Inner"]).unwrap(), ["own"]);
+        assert_eq!(names(&["Outer / Inner / own"]).unwrap(), ["own"]);
+        for unknown in ["nope", "Inner / own"] {
+            let expected = Err(UnknownFolder(unknown.into()));
+            assert_eq!(names(&["Outer", unknown]), expected);
+        }
     }
 }

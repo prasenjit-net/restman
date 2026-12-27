@@ -1,5 +1,6 @@
 //! Workbench layout. Components show the app's state, edit documents in place,
 //! and return commands for the rest; they never touch files themselves.
+mod chart;
 mod console;
 mod dialog;
 mod editor;
@@ -8,6 +9,7 @@ mod fields;
 mod finder;
 mod icons;
 mod inspector;
+mod load;
 mod request;
 mod response;
 mod runner;
@@ -73,8 +75,10 @@ pub(crate) fn workbench(app: &mut RestmanApp, ui: &mut Ui, commands: &mut Vec<Co
     let panes = app.layout;
     let code_width = panes.code_width.clamp(240.0, 620.0);
     let side_width = panes.sidebar_width.clamp(190.0, 460.0);
-    app.squeezed = panes.code && center.width() - side_width - code_width - 2.0 < CENTER_WIDTH;
-    let code = panes.code.then(|| {
+    // It has nothing to say about load tests, whose reports need the room.
+    let code = panes.code && app.tab().is_none_or(|tab| tab.subject != Subject::Load);
+    app.squeezed = code && center.width() - side_width - code_width - 2.0 < CENTER_WIDTH;
+    let code = code.then(|| {
         // At the smallest window size, the code still leaves room for the rest.
         let width = code_width.min(center.width() - 320.0);
         let pane = center.with_min_x(center.right() - width);
@@ -221,6 +225,21 @@ fn activity_bar(ui: &mut Ui, app: &RestmanApp, commands: &mut Vec<Command>) {
             subject: Subject::Runner,
             preview: false,
         });
+    }
+    y += 44.0;
+    let testing = app.tab().is_some_and(|tab| tab.subject == Subject::Load);
+    let known = !app.collections.is_empty() || !app.loads.sessions.is_empty();
+    if known && button(ui, y, Icon::Load, "Load tests", testing) {
+        commands.push(Command::Show {
+            subject: Subject::Load,
+            preview: false,
+        });
+    }
+    if app.loads.active() > 0 {
+        // Something is going on, whatever tab is open.
+        let at = pos2(rect.center().x + 10.0, y - 10.0);
+        ui.painter().circle_filled(at, 5.5, colors().chrome);
+        ui.painter().circle_filled(at, 3.5, colors().accent);
     }
     if button(ui, rect.bottom() - 26.0, Icon::Gear, "Settings", false) {
         commands.push(Command::AskSettings);
@@ -387,6 +406,7 @@ fn describe(app: &RestmanApp, subject: &Subject) -> (String, String) {
             (item.request.method().to_owned(), name)
         }
         Subject::Runner => (String::new(), "Runner".into()),
+        Subject::Load => (String::new(), "Load".into()),
         Subject::Item(place) => {
             let Some(open) = app.collection(place.collection) else {
                 return Default::default();
@@ -442,6 +462,8 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
         drafts,
         runner,
         runner_view,
+        loads,
+        environment,
         layout,
         preview,
         ..
@@ -501,6 +523,15 @@ fn content(ui: &mut Ui, app: &mut RestmanApp, commands: &mut Vec<Command>) {
                     commands,
                 );
             }
+        }
+        Subject::Load => {
+            let around = load::Around {
+                collections,
+                environments,
+                environment: *environment,
+                variables: &variables,
+            };
+            load::show(ui, loads, &around, commands);
         }
         Subject::Item(place) => {
             let mut open = collections.iter_mut();

@@ -90,6 +90,12 @@ impl Profile {
         self.end
     }
 
+    /// How many users there are at which time, in between on a straight line.
+    /// The last number lasts until the end.
+    pub fn points(&self) -> &[(Duration, f64)] {
+        &self.points
+    }
+
     /// When a user, counted from 0, is wanted next: now, later or never.
     fn wanted(&self, user: usize, now: Duration) -> Option<Duration> {
         let user = user as f64;

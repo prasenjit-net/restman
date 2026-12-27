@@ -78,14 +78,15 @@ impl Times {
     }
 
     /// How many fell into each of a number of ranges between the shortest and
-    /// the longest, with the end of each range. Each is 26% wider than the one
-    /// before, which makes ten for every factor of ten.
+    /// the longest, with the end of each range. Each is 5% wider than the one
+    /// before, which makes 48 for every factor of ten.
     pub fn distribution(&self) -> Vec<(Duration, u64)> {
         let Some(histogram) = &self.histogram else {
             return Vec::new();
         };
-        let step = |micros: u64| ((micros.max(1) as f64).log10() * 10.0).floor() as i32;
-        let end = |step: i32| 10_f64.powf(f64::from(step + 1) / 10.0);
+        const STEPS: f64 = 48.0;
+        let step = |micros: u64| ((micros.max(1) as f64).log10() * STEPS).floor() as i32;
+        let end = |step: i32| 10_f64.powf(f64::from(step + 1) / STEPS);
         let mut ranges = Vec::new();
         let (first, last) = (step(histogram.min()), step(histogram.max()));
         ranges.extend((first..=last).map(|step| (Duration::from_secs_f64(end(step) / 1e6), 0)));
